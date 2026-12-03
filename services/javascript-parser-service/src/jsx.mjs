@@ -8,7 +8,7 @@ function tagIdentity(node) {
 }
 
 /** Read a JSX primary expression. The host parser owns embedded JavaScript expressions. */
-export function readJsxTree(text, start, { readExpression, skipSpace, record, fail }) {
+export function readJsxTree(text, start, { readExpression, readTypeArguments, skipSpace, record, fail }) {
   let offset = start;
   const children = [];
   const is = token => text.startsWith(token, offset);
@@ -88,7 +88,7 @@ export function readJsxTree(text, start, { readExpression, skipSpace, record, fa
   }
 
   function nested() {
-    const result = readJsxTree(text, offset, { readExpression, skipSpace, record, fail });
+    const result = readJsxTree(text, offset, { readExpression, readTypeArguments, skipSpace, record, fail });
     offset = result.end;
     return result;
   }
@@ -99,6 +99,13 @@ export function readJsxTree(text, start, { readExpression, skipSpace, record, fa
   const tagName = fragment ? null : name(true);
   const attributes = [];
   space();
+  let typeArguments;
+  if (!fragment && readTypeArguments && is("<")) {
+    const args = readTypeArguments(offset);
+    typeArguments = args.typeArguments;
+    offset = args.end;
+    space();
+  }
   while (!fragment && !is(">") && !is("/")) {
     attributes.push(is("{") ? expression("spread") : attribute());
     space();
@@ -110,7 +117,9 @@ export function readJsxTree(text, start, { readExpression, skipSpace, record, fa
   }
   expect(">");
   const opening = fragment ? node("JSXOpeningFragment", start)
-    : node("JSXOpeningElement", start, { name: tagName, attributes, selfClosing });
+    : node("JSXOpeningElement", start, {
+      name: tagName, ...(typeArguments && { typeArguments }), attributes, selfClosing,
+    });
   if (selfClosing) return node("JSXElement", start, { openingElement: opening, closingElement: null, children });
 
   while (!is("</")) {

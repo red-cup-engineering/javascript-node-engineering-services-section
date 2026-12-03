@@ -20,8 +20,25 @@ Run `npm ci`, then `npm test` and `npm run test:consumer`.
 `parseJsx(text, options)` accepts JSX elements and fragments together with
 JavaScript and returns a syntax tree with exact source offsets. JavaScript
 expressions inside JSX participate in `walkJavaScript`. JSX text and quoted
-attributes preserve their source spelling. TypeScript syntax has a separate
-grammar.
+attributes preserve their source spelling.
+
+## TypeScript and TSX
+
+`parseTypeScript(text, { jsx: true })` admits TSX. Omit `jsx` to read
+TypeScript with angle-bracket assertions enabled. Both modes return a Program
+with the original source offsets. The AST preserves type-only module
+specifiers, external import assignments and `TSImportType` nodes separately
+from runtime imports. `walkJavaScript` traverses both type and runtime nodes.
+
+The supported grammar includes type aliases, interfaces, ordinary type
+annotations, typed functions and arrows, common generic and compound types,
+generic calls, index signatures, assertions, import type attributes, and JSX
+tag type arguments. Syntax outside this profile, such as enums, namespaces,
+and mapped types, can be handled by a
+compatibility parser when this entrypoint raises `SyntaxError`. This parser
+does not perform type checking. Use the TypeScript syntax tree for source
+reading and extraction. The JavaScript lexical binding and module evidence APIs
+keep their original JavaScript contracts.
 
 ## Module-reference sites
 

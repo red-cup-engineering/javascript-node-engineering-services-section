@@ -2,7 +2,7 @@
 // expressions so clients can distinguish dependency evidence from execution.
 const TYPE_CLASS_MODIFIERS = new Set(["abstract", "accessor", "declare", "override", "private", "protected", "public", "readonly", "static"]);
 const TYPE_PARAMETER_PROPERTY_MODIFIERS = new Set(["override", "private", "protected", "public", "readonly"]);
-const AMBIENT_DECLARATIONS = new Set(["abstract", "class", "const", "enum", "function", "let", "var"]);
+const AMBIENT_DECLARATIONS = new Set(["abstract", "class", "const", "enum", "function", "global", "let", "module", "namespace", "var"]);
 
 export const withTypeScript = Base => class extends Base {
   consumeTypeOnlyImportModifier() {
@@ -33,12 +33,32 @@ export const withTypeScript = Base => class extends Base {
   }
 
   parseImportEquals(start, id, typeOnly) {
-    this.expect("require");
-    this.expect("(");
-    const source = this.parseModuleSource();
-    this.expect(")");
+    let source = null;
+    let moduleReference = null;
+    if (this.isName("require") && this.peek().value === "(") {
+      this.advance();
+      this.expect("(");
+      source = this.parseModuleSource();
+      this.expect(")");
+    } else {
+      this.assertTypeName();
+      moduleReference = this.parseTypeName(true);
+    }
     this.semicolon();
-    return this.finish({ type: "TSImportEqualsDeclaration", id, source, importKind: typeOnly ? "type" : "value" }, start);
+    return this.finish({ type: "TSImportEqualsDeclaration", id, source, moduleReference, importKind: typeOnly ? "type" : "value" }, start);
+  }
+
+  parseTypeScriptExport(start) {
+    if (this.eat("=")) {
+      const expression = this.parseAssignment(false);
+      this.semicolon();
+      return this.finish({ type: "TSExportAssignment", expression }, start);
+    }
+    this.expect("as");
+    this.expect("namespace");
+    const name = this.bindingIdentifierLoose();
+    this.semicolon();
+    return this.finish({ type: "TSNamespaceExportDeclaration", name }, start);
   }
 
   parseParameterType(parameter, allowOptional) {
@@ -56,6 +76,7 @@ export const withTypeScript = Base => class extends Base {
     this.parseParameterType(left, true);
     let parameter = left;
     if (this.eat("=")) {
+      if (receiver) this.unexpected("A receiver parameter cannot have an initializer");
       const right = this.parseAssignment(false);
       parameter = this.finish({ type: "AssignmentPattern", left, right }, left.start);
     }
@@ -81,11 +102,41 @@ export const withTypeScript = Base => class extends Base {
     const { start, value: modifier } = this.token;
     if (next.newlineBefore || (modifier === "abstract" ? next.value !== "class" : !AMBIENT_DECLARATIONS.has(next.value))) return null;
     this.advance();
-    const declaration = this.parseStatement();
+    const declaration = this.isName("global") ? this.parseModuleDeclaration() : this.parseStatement();
     if (!declaration.type.endsWith("Declaration")) this.unexpected("Expected a declaration after a TypeScript modifier");
     declaration.start = start;
     declaration[modifier] = true;
     return declaration;
+  }
+
+  isModuleDeclarationAhead() {
+    const next = this.peek();
+    if (next.newlineBefore) return false;
+    if (this.isName("module") && next.type === "string") return true;
+    return next.type === "name" && this.probe(() => {
+      this.advance();
+      this.parseTypeName(true);
+      return this.is("{");
+    });
+  }
+
+  parseModuleDeclaration() {
+    const { start, value: kind } = this.token;
+    this.advance();
+    const external = kind === "module" && this.token.type === "string";
+    let id = null;
+    if (external) id = this.parseModuleSource();
+    else if (kind !== "global") {
+      this.assertTypeName();
+      id = this.parseTypeName(true);
+    }
+    let body = null;
+    if (!this.is("{") && external) this.semicolon();
+    else {
+      body = this.parseBlock(true);
+      body.type = "TSModuleBlock";
+    }
+    return this.finish({ type: "TSModuleDeclaration", kind, id, body }, start);
   }
 
   probe(read) {
@@ -332,10 +383,10 @@ export const withTypeScript = Base => class extends Base {
     return /^(?:break|case|catch|class|const|continue|debugger|default|delete|do|else|enum|export|extends|finally|for|function|if|in|instanceof|new|return|super|switch|throw|try|var|while|with)$/u.test(this.token.value);
   }
 
-  parseTypeName() {
+  parseTypeName(bindingProperties = false) {
     let name = this.identifierName();
     while (this.eat(".")) {
-      const right = this.identifierName();
+      const right = bindingProperties ? this.bindingIdentifierLoose() : this.identifierName();
       name = this.finish({ type: "TSQualifiedName", left: name, right }, name.start);
     }
     return name;
@@ -554,13 +605,18 @@ export const withTypeScript = Base => class extends Base {
     return this.finish({ type: "TSInterfaceDeclaration", id, typeParameters, heritage, body }, start);
   }
 
+  assertTypeName() {
+    if (this.token.type !== "name" || this.isTypeReservedName()
+      || this.isName("implements") || this.isName("import") || this.isName("this")) {
+      this.unexpected("Expected a qualified type name");
+    }
+  }
+
   parseTypeHeritage(type) {
     const heritage = [];
     do {
       const start = this.token.start;
-      if (this.isTypeReservedName() || this.isName("implements") || this.isName("import") || this.isName("this")) {
-        this.unexpected("Expected a heritage type name");
-      }
+      this.assertTypeName();
       const expression = this.parseTypeName();
       const typeArguments = this.is("<") ? this.parseTypeArguments() : null;
       heritage.push(this.finish({ type, expression, typeArguments }, start));

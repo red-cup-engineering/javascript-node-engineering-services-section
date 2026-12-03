@@ -261,6 +261,106 @@ test("computed object type members and construct signatures retain their nested 
   assert.deepEqual(evidence, ["iterator", "tag", "setter", "caller", "caller", "constraints", "constructor", "command", "factory"]);
 });
 
+test("decorators, class index signatures and assigned assertions retain evidence", () => {
+  const source = `
+    @require("class")
+    export default @require("export") abstract class Service {
+      readonly [key: string]: import("index").Entry;
+      @require("method")
+      [require("key")](@require("parameter") ...data: import("arguments").Input[]) {}
+    }
+    (registry.item as import("entry").Entry) = require("value");
+    registry.item! = require("updated");
+  `;
+  const program = parseTypeScript(source);
+  const [exported, assignment, update] = program.body;
+  assert.equal(exported.declaration.decorators.length, 2);
+  assert.equal(exported.declaration.body.body[0].type, "TSIndexSignature");
+  assert.equal(exported.declaration.body.body[1].value.params[0].decorators.length, 1);
+  assert.equal(assignment.expression.left.type, "TSAsExpression");
+  assert.equal(update.expression.left.type, "TSNonNullExpression");
+  const evidence = [];
+  walkJavaScript(program, node => {
+    if (node.type === "TSImportType") evidence.push(node.source.value);
+    if (node.type === "CallExpression") evidence.push(node.arguments[0].value);
+  });
+  assert.deepEqual(evidence.sort(), ["arguments", "class", "entry", "export", "index", "key", "method", "parameter", "updated", "value"]);
+});
+
+test("typed variable, resource, declaration and import forms preserve their reference nodes", () => {
+  const source = `
+    using resource = require("resource");
+    await using connection = require("connection");
+    for await (await using resource of import("collection")) {}
+    for (using of resources) {}
+    let pending!: import("pending").Entry;
+    try {} catch (failure: import("failure").Error) {}
+    export default interface Service { property; missing?; method(); new(); }
+    type Mapped = { [Key in Keys]: Value; field: import("field").T };
+    import Bridge = require(\`bridge\`);
+    type Indirect = import(Left | import("inner").Right, { with: { type: require("attribute") } }).Entry;
+    const loaded = import<import("parameter").T>("dynamic", options, require("extra"));
+    const empty = import();
+  `;
+  const program = parseTypeScript(source);
+  const [resource, connection, loop, usingOf, pending, guarded, exported, mapped] = program.body;
+  assert.equal(resource.kind, "using");
+  assert.equal(connection.kind, "await using");
+  assert.equal(loop.left.kind, "await using");
+  assert.equal(usingOf.left.name, "using");
+  assert.equal(pending.declarations[0].definite, true);
+  assert.equal(guarded.handler.param.typeAnnotation.type, "TSTypeAnnotation");
+  assert.equal(exported.declaration.type, "TSInterfaceDeclaration");
+  assert.equal(mapped.typeAnnotation.members[0].key.name, "field");
+  const references = [];
+  walkJavaScript(program, node => {
+    if (node.source?.type === "Literal") references.push(node.source.value);
+    if (node.source?.type === "TemplateLiteral") references.push(node.source.quasis[0].value.cooked);
+    if (node.type === "CallExpression") references.push(node.arguments[0].value);
+  });
+  assert.deepEqual(references.sort(), [
+    "attribute", "bridge", "collection", "connection", "dynamic", "extra", "failure",
+    "field", "inner", "parameter", "pending", "resource",
+  ]);
+});
+
+test("deferred imports and legacy type syntax preserve literal dependency evidence", () => {
+  const source = `
+    import defer * as lazy from "lazy";
+    import defer from "ordinary";
+    import type from = require("alias");
+    type Callback<> = function(!import("input").T, ?): import("output").T?;
+    interface Shape { build(option = require("default")): Container<>; }
+    let left = require("left"),
+      right = require("right");
+  `;
+  const program = parseTypeScript(source);
+  assert.equal(program.body[0].phase, "defer");
+  assert.equal(program.body[1].phase, undefined);
+  assert.equal(program.body[2].id.name, "from");
+  assert.equal(program.body[3].typeAnnotation.params[1].typeAnnotation.type, "TSUnknownType");
+  assert.equal(program.body[3].typeAnnotation.returnType.typeAnnotation.type, "TSNullableType");
+  assert.equal(program.body[5].declarations.length, 2);
+  const references = [];
+  walkJavaScript(program, node => {
+    if (node.source) references.push(node.source.value);
+    if (node.type === "CallExpression") references.push(node.arguments[0].value);
+  });
+  assert.deepEqual(references, ["lazy", "ordinary", "alias", "input", "output", "default", "left", "right"]);
+});
+
+test("typed source reports legacy numeric and string escapes at the original token position", () => {
+  for (const [source, column, detail] of [
+    ["const value = 012;", 15, "Octal literals are not allowed. Use the syntax '0o12'."],
+    ["const value = 08;", 15, "Decimals with leading zeros are not allowed."],
+    ["const value = 0_0;", 16, "Numeric separators are not allowed here."],
+    [String.raw`const value = "\141";`, 16, String.raw`Octal escape sequences are not allowed. Use the syntax '\x61'.`],
+    [String.raw`const value = "\8";`, 16, String.raw`Escape sequence '\8' is not allowed.`],
+  ]) {
+    assert.throws(() => parseTypeScript(source), { name: "SyntaxError", detail, line: 1, column });
+  }
+});
+
 test("TypeScript refuses incomplete declarations and unsupported grammar for compatibility", () => {
   for (const source of [
     "type Broken = Box<;",
@@ -268,7 +368,7 @@ test("TypeScript refuses incomplete declarations and unsupported grammar for com
     "interface Broken { field: }",
     "import Broken = require();",
     "type Missing = import().Member;",
-    "@decorator class Compatibility {}",
+    "@decorator interface Broken {}",
     'namespace Broken { export import Alias = Old.default; }',
     'declare global interface Bad {}',
     'export as namespace;',

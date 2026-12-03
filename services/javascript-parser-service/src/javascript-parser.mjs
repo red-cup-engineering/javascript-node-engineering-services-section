@@ -66,9 +66,11 @@ export function lineColumnOf(text, pos) {
   return { line, column: pos - lineStart + 1 };
 }
 
-function fail(text, pos, message) {
+function fail(text, pos, message, code) {
   const { line, column } = lineColumnOf(text, pos);
   const error = new SyntaxError(`${message} (${line}:${column})`);
+  error.detail = message;
+  if (code) error.code = code;
   error.pos = pos;
   error.line = line;
   error.column = column;
@@ -78,8 +80,9 @@ function fail(text, pos, message) {
 // ── scanner ──────────────────────────────────────────────────────────────────
 
 class Scanner {
-  constructor(text) {
+  constructor(text, typescript) {
     this.text = text;
+    this.typescript = typescript;
     this.pos = 0;
     this.braces = [];
     this.comments = [];
@@ -239,7 +242,17 @@ class Scanner {
       numericDigits(kind === "x" ? /[0-9a-fA-F]/u : kind === "o" ? /[0-7]/u : /[01]/u);
       if (text[pos] === "n") { bigint = true; pos += 1; }
     } else {
-      if (text[start] === "0" && text[start + 1] === "_") fail(text, start + 1, "Invalid numeric separator");
+      if (text[start] === "0" && text[start + 1] === "_") {
+        if (this.typescript) fail(text, start + 1, "Numeric separators are not allowed here.", "ERR_TYPED_LITERAL");
+        fail(text, start + 1, "Invalid numeric separator");
+      }
+      if (this.typescript && text[start] === "0" && isDigit(text.charCodeAt(start + 1))) {
+        const digits = /^[0-9]+/u.exec(text.slice(start))[0];
+        if (/^0[0-7]+$/u.test(digits)) {
+          fail(text, start, `Octal literals are not allowed. Use the syntax '0o${digits.slice(1).replace(/^0+(?=.)/u, "")}'.`, "ERR_TYPED_LITERAL");
+        }
+        fail(text, start, "Decimals with leading zeros are not allowed.", "ERR_TYPED_LITERAL");
+      }
       numericDigits(/[0-9]/u, false);
       let decimal = false;
       if (text[pos] === ".") {
@@ -334,8 +347,18 @@ class Scanner {
       if (ch === "\\") {
         this.pos += 1;
         const escape = text[this.pos];
-        legacy ||= /^[1-9]$/u.test(escape ?? "") || escape === "0" && isDigit(text.charCodeAt(this.pos + 1));
-        value += this.readEscape(false);
+        const start = this.pos - 1;
+        const legacyEscape = /^[1-9]$/u.test(escape ?? "") || escape === "0" && isDigit(text.charCodeAt(this.pos + 1));
+        const decoded = this.readEscape(false);
+        if (this.typescript && legacyEscape) {
+          const hex = decoded.charCodeAt(0).toString(16).padStart(2, "0");
+          const message = escape === "8" || escape === "9"
+            ? `Escape sequence '${text.slice(start, this.pos)}' is not allowed.`
+            : `Octal escape sequences are not allowed. Use the syntax '\\x${hex}'.`;
+          fail(text, start, message, "ERR_TYPED_LITERAL");
+        }
+        legacy ||= legacyEscape;
+        value += decoded;
         continue;
       }
       if (ch === "\n" || ch === "\r") fail(text, this.pos, "Unterminated string");
@@ -418,7 +441,7 @@ class Parser {
     this.jsx = options.jsx === true;
     this.typescript = options.typescript === true;
     this.markParenthesized = options.markParenthesized === true;
-    this.scanner = new Scanner(text);
+    this.scanner = new Scanner(text, this.typescript);
     this.tokens = [];
     this.inFunction = false;
     this.inAsync = this.sourceType === "module";
@@ -507,6 +530,7 @@ class Parser {
     const token = this.token;
     const start = token.start;
     if (token.type === "punct") {
+      if (this.typescript && token.value === "@") return this.parseDecoratedClass();
       if (token.value === "{") return this.parseBlock();
       if (token.value === ";") { this.advance(); return this.finish({ type: "EmptyStatement" }, start); }
     }
@@ -533,6 +557,9 @@ class Parser {
           if (this.typescript && this.peek().value === "enum") return this.parseEnum(true);
           return this.parseVariableStatement();
         case "var": return this.parseVariableStatement();
+        case "using": case "await":
+          if (this.typescript && this.isUsingDeclarationAhead()) return this.parseVariableStatement();
+          break;
         case "let": {
           const next = this.peek();
           if (next.type === "name" && !["in", "instanceof"].includes(next.value) || next.value === "[" || next.value === "{") return this.parseVariableStatement();
@@ -595,7 +622,7 @@ class Parser {
         }
         case "import": {
           const next = this.peek();
-          if (next.value !== "(" && next.value !== ".") {
+          if (next.value !== "(" && next.value !== "." && !(this.typescript && next.value === "<")) {
             if (!topLevel) this.unexpected("import declarations may only appear at top level");
             return this.parseImport();
           }
@@ -658,18 +685,27 @@ class Parser {
 
   parseVariableDeclaration(noIn) {
     const start = this.token.start;
-    const kind = this.token.value;
+    const kind = this.isName("await") ? "await using" : this.token.value;
     this.advance();
+    if (kind === "await using") this.expect("using");
     const declarations = [];
-    do {
+    if (this.typescript && noIn && this.isForOfWithMissingBinding()) {
+      return this.finish({ type: "VariableDeclaration", kind, declarations }, start);
+    }
+    for (;;) {
       const declaratorStart = this.token.start;
       const id = this.parseBindingTarget();
+      const definite = this.typescript && !noIn && id.type === "Identifier" && !this.token.newlineBefore && this.eat("!");
       const typeAnnotation = this.typescript ? this.parseTypeAnnotation() : null;
       const init = this.eat("=") ? this.parseAssignment(noIn) : null;
       const declarator = { type: "VariableDeclarator", id, init };
+      if (definite) declarator.definite = true;
       if (typeAnnotation) declarator.typeAnnotation = typeAnnotation;
       declarations.push(this.finish(declarator, declaratorStart));
-    } while (this.eat(","));
+      if (!this.eat(",")) break;
+      if (this.typescript && (this.is(";") || this.is("}") || this.token.type === "eof"
+        || this.token.newlineBefore && this.token.type === "name" && this.isReservedIdentifier(this.token.value))) break;
+    }
     return this.finish({ type: "VariableDeclaration", kind, declarations }, start);
   }
 
@@ -756,15 +792,18 @@ class Parser {
     let init = null;
     if (this.is(";")) {
       // no initializer
-    } else if (this.isName("var") || this.isName("const") || (this.isName("let") && (() => { const next = this.peek(); return next.type === "name" || next.value === "[" || next.value === "{"; })())) {
+    } else if (this.isName("var") || this.isName("const") || (this.typescript && this.isUsingDeclarationAhead(true))
+      || (this.isName("let") && (this.typescript || this.peek().type === "name" || ["[", "{"].includes(this.peek().value)))) {
       init = this.parseVariableDeclaration(true);
     } else {
       init = this.parseExpression(true);
     }
+    if (this.typescript && isAwait && !this.isName("of")) this.unexpected("Expected of after for await initializer");
     if (init && (this.isName("of") || this.is("in"))) {
       const kind = this.isName("of") ? "ForOfStatement" : "ForInStatement";
       this.advance();
-      const left = init.type === "VariableDeclaration" ? init : this.toAssignable(init);
+      const assignmentPattern = init.type === "ArrayExpression" || init.type === "ObjectExpression";
+      const left = init.type === "VariableDeclaration" || (this.typescript && !assignmentPattern) ? init : this.toAssignable(init);
       const right = kind === "ForOfStatement" ? this.parseAssignment(false) : this.parseExpression();
       this.expect(")");
       const body = this.parseStatement();
@@ -792,6 +831,7 @@ class Parser {
       let param = null;
       if (this.eat("(")) {
         param = this.parseBindingTarget();
+        if (this.typescript) this.parseParameterType(param, false);
         this.expect(")");
       }
       const body = this.parseBlock();
@@ -858,14 +898,15 @@ class Parser {
     this.expect("(");
     const params = [];
     while (!this.is(")")) {
-      if (this.is("...")) {
+      if (this.typescript) {
+        params.push(this.parseTypedParameter(allowParameterProperty));
+      } else if (this.is("...")) {
         const start = this.token.start;
         this.advance();
         const argument = this.parseBindingTarget();
-        if (this.typescript) this.parseParameterType(argument, false);
         params.push(this.finish({ type: "RestElement", argument }, start));
       } else {
-        params.push(this.typescript ? this.parseTypedParameter(allowParameterProperty) : this.parseBindingElement());
+        params.push(this.parseBindingElement());
       }
       if (!this.is(")")) this.expect(",");
     }
@@ -879,7 +920,7 @@ class Parser {
     if (this.token.type === "name" && !this.is("extends") && !(this.typescript && this.is("implements"))) {
       id = this.typescript ? this.bindingIdentifierLoose() : this.identifierName();
     }
-    else if (isStatement && !allowAnonymous) this.unexpected("Expected a class name");
+    else if (isStatement && !allowAnonymous && !this.typescript) this.unexpected("Expected a class name");
     const typeParameters = this.typescript ? this.parseTypeParameters() : null;
     // ClassHeritage is a LeftHandSideExpression, including constructor factories.
     let superClass = null;
@@ -909,7 +950,14 @@ class Parser {
 
   parseClassMember() {
     const start = this.token.start;
-    const modifiers = this.typescript ? this.parseClassModifiers() : null;
+    const decorators = this.typescript ? this.parseDecorators() : [];
+    const modifiers = this.typescript ? this.parseClassModifiers(false, decorators) : null;
+    if (this.typescript && this.isTypeIndexSignatureAhead()) {
+      const signature = this.parseTypeIndexSignature(start, modifiers.includes("readonly"));
+      if (modifiers.length) signature.modifiers = modifiers;
+      if (decorators.length) signature.decorators = decorators;
+      return signature;
+    }
     let isStatic = modifiers?.includes("static") ?? false;
     let kind = "method";
     let isAsync = false;
@@ -928,7 +976,9 @@ class Parser {
       this.inFunction = true; this.inAsync = false; this.inGenerator = false;
       const block = this.parseBlock();
       [this.inFunction, this.inAsync, this.inGenerator] = saved;
-      return this.finish({ type: "StaticBlock", body: block.body }, start);
+      const node = { type: "StaticBlock", body: block.body };
+      if (decorators.length) node.decorators = decorators;
+      return this.finish(node, start);
     }
     if (this.isName("async") && modifierFollows() && !this.peek().newlineBefore) { this.advance(); isAsync = true; }
     if (this.eat("*")) generator = true;
@@ -945,6 +995,7 @@ class Parser {
       const method = { type: "MethodDefinition", key, computed, value, kind: isConstructor ? "constructor" : kind, static: isStatic };
       if (optional) method.optional = true;
       if (modifiers?.length) method.modifiers = modifiers;
+      if (decorators.length) method.decorators = decorators;
       return this.finish(method, start);
     }
     if (this.typescript && kind !== "method") this.unexpected("Expected an accessor signature");
@@ -963,6 +1014,7 @@ class Parser {
     if (definite) field.definite = true;
     if (typeAnnotation) field.typeAnnotation = typeAnnotation;
     if (modifiers?.length) field.modifiers = modifiers;
+    if (decorators.length) field.decorators = decorators;
     return this.finish(field, start);
   }
 
@@ -1018,9 +1070,9 @@ class Parser {
       const start = this.token.start;
       const key = this.token.type === "string" ? (() => { const token = this.token; this.advance(); return this.literalFromToken(token); })() : this.identifierName();
       this.expect(":");
-      const value = this.parseModuleSource();
+      const value = this.typescript ? this.parseAssignment(false) : this.parseModuleSource();
       attributes.push(this.finish({ type: "ImportAttribute", key, value }, start));
-      if (!this.is("}")) this.expect(",");
+      if (!this.is("}") && !(this.typescript && this.eat(";"))) this.expect(",");
     }
     this.advance();
     return attributes;
@@ -1036,10 +1088,11 @@ class Parser {
     this.advance();
     const specifiers = [];
     const typeOnly = this.typescript && this.consumeTypeOnlyImportModifier();
+    const deferred = this.typescript && !typeOnly && this.consumeDeferredImportModifier();
     if (this.token.type !== "string") {
       if (this.token.type === "name") {
         const local = this.typescript ? this.bindingIdentifier() : this.identifierName();
-        if (this.typescript && this.eat("=")) return this.parseImportEquals(start, local, typeOnly);
+        if (this.typescript && !deferred && this.eat("=")) return this.parseImportEquals(start, local, typeOnly);
         specifiers.push(this.finish({ type: "ImportDefaultSpecifier", local }, local.start));
         const comma = this.eat(",");
         if (this.typescript && (comma ? !this.is("{") && !this.is("*") : !this.isName("from"))) {
@@ -1074,11 +1127,12 @@ class Parser {
       }
       this.expect("from");
     }
-    const source = this.parseModuleSource();
+    const source = this.typescript ? this.parseTypeScriptModuleSource() : this.parseModuleSource();
     const attributes = this.parseImportAttributes();
     this.semicolon();
     const declaration = { type: "ImportDeclaration", specifiers, source, attributes };
     if (typeOnly) declaration.importKind = "type";
+    if (deferred) declaration.phase = "defer";
     return this.finish(declaration, start);
   }
 
@@ -1097,7 +1151,7 @@ class Parser {
       this.advance();
       const exported = this.eat("as") ? this.moduleExportName() : null;
       this.expect("from");
-      const source = this.parseModuleSource();
+      const source = this.typescript ? this.parseTypeScriptModuleSource() : this.parseModuleSource();
       const attributes = this.parseImportAttributes();
       this.semicolon();
       const declaration = { type: "ExportAllDeclaration", exported, source, attributes };
@@ -1107,7 +1161,11 @@ class Parser {
     if (this.eat("default")) {
       const declarationStart = this.token.start;
       let declaration;
-      if (this.isName("function")) {
+      if (this.typescript && this.is("@")) {
+        declaration = this.parseDecoratedClass(true);
+      } else if (this.typescript && this.isName("interface") && this.isTypeDeclarationAhead()) {
+        declaration = this.parseInterface();
+      } else if (this.isName("function")) {
         declaration = this.parseFunction(declarationStart, true, false, true);
       } else if (this.isName("async") && this.peek().value === "function" && !this.peek().newlineBefore) {
         this.advance();
@@ -1141,7 +1199,7 @@ class Parser {
       let source = null;
       let attributes = [];
       if (this.eat("from")) {
-        source = this.parseModuleSource();
+        source = this.typescript ? this.parseTypeScriptModuleSource() : this.parseModuleSource();
         attributes = this.parseImportAttributes();
       }
       this.semicolon();
@@ -1378,7 +1436,7 @@ class Parser {
     return !node.parenthesized && (node.type === "JSXElement" || node.type === "JSXFragment");
   }
 
-  parseSubscripts(base, allowCalls) {
+  parseSubscripts(base, allowCalls, { decorator = false } = {}) {
     const start = base.start;
     let expression = base;
     let chained = false;
@@ -1404,7 +1462,7 @@ class Parser {
       } else if (this.eat(".")) {
         const property = this.parseMemberName();
         expression = this.finish({ type: "MemberExpression", object: expression, property, computed: false, optional: false }, start);
-      } else if (this.eat("[")) {
+      } else if (!decorator && this.eat("[")) {
         const property = this.parseExpression();
         this.expect("]");
         expression = this.finish({ type: "MemberExpression", object: expression, property, computed: true, optional: false }, start);
@@ -1573,6 +1631,14 @@ class Parser {
               const property = this.identifierName();
               return this.finish({ type: "MetaProperty", meta, property }, start);
             }
+            if (this.typescript) {
+              const typeArguments = this.is("<") ? this.parseTypeArguments() : null;
+              const [source = null, options = null, ...extraArguments] = this.parseArguments();
+              const node = { type: "ImportExpression", source, options };
+              if (typeArguments) node.typeArguments = typeArguments;
+              if (extraArguments.length) node.extraArguments = extraArguments;
+              return this.finish(node, start);
+            }
             this.expect("(");
             const source = this.parseAssignment(false);
             let options = null;
@@ -1736,6 +1802,9 @@ class Parser {
       case "AssignmentExpression":
         if (node.operator !== "=") break;
         return { type: "AssignmentPattern", left: this.toAssignable(node.left), right: node.right, start: node.start, end: node.end };
+      case "TSAsExpression": case "TSSatisfiesExpression": case "TSTypeAssertion": case "TSNonNullExpression":
+        node.expression = this.toAssignable(node.expression);
+        return node;
       case "ChainExpression":
         break;
       default: break;
@@ -1755,7 +1824,10 @@ export function parseJavaScript(text, { sourceType = "module", markParenthesized
   return new Parser(text, { sourceType, markParenthesized }).parseProgram();
 }
 
-export const javascriptParserFeatures = Object.freeze({ markParenthesized: true });
+export const javascriptParserFeatures = Object.freeze({
+  markParenthesized: true,
+  typedReferenceReading: true,
+});
 
 /** Parse JSX and JavaScript together. JSX text and attribute string values
  * preserve their source spelling. Grouped expressions carry `parenthesized: true`.
@@ -1767,8 +1839,8 @@ export function parseJsx(text, { sourceType = "module" } = {}) {
 
 const TypeScriptParser = withTypeScript(Parser);
 
-/** Parse the supported TypeScript grammar together with JavaScript or JSX.
- * Unsupported syntax throws SyntaxError so a compatibility parser can take over.
+/** Parse TypeScript source, optionally including JSX.
+ * A syntax error provides its zero-based offset and one-based line and column.
  */
 export function parseTypeScript(text, { sourceType = "module", jsx = false } = {}) {
   if (typeof text !== "string") throw new TypeError("TypeScript source must be a string");

@@ -2,7 +2,7 @@
 // expressions so clients can distinguish dependency evidence from execution.
 const TYPE_CLASS_MODIFIERS = new Set(["abstract", "accessor", "declare", "override", "private", "protected", "public", "readonly", "static"]);
 const TYPE_PARAMETER_PROPERTY_MODIFIERS = new Set(["override", "private", "protected", "public", "readonly"]);
-const AMBIENT_DECLARATIONS = new Set(["abstract", "class", "const", "enum", "function", "global", "let", "module", "namespace", "var"]);
+const AMBIENT_DECLARATIONS = new Set(["abstract", "class", "const", "enum", "function", "global", "interface", "let", "module", "namespace", "type", "var"]);
 
 export const withTypeScript = Base => class extends Base {
   consumeTypeOnlyImportModifier() {
@@ -286,6 +286,8 @@ export const withTypeScript = Base => class extends Base {
       const typeAnnotation = this.parsePostfixType();
       return this.finish({ type: "TSTypeOperator", operator, typeAnnotation }, start);
     }
+    const abstract = this.isName("abstract") && this.peek().value === "new" && !this.peek().newlineBefore;
+    if (abstract || this.isName("new")) return this.parseTypeConstructor(abstract);
     if (this.is("(") || this.is("<")) {
       if (this.isTypeFunctionAhead()) return this.parseTypeFunction();
     }
@@ -303,6 +305,12 @@ export const withTypeScript = Base => class extends Base {
       }
       this.expect("]");
       return this.finish({ type: "TSTupleType", elementTypes }, start);
+    }
+    if (this.eat("-")) {
+      if (this.token.type !== "num") this.unexpected("Expected a negative literal type");
+      const argument = this.parseExpressionAtom();
+      const literal = this.finish({ type: "UnaryExpression", operator: "-", prefix: true, argument }, start);
+      return this.finish({ type: "TSLiteralType", literal }, start);
     }
     if (this.token.type === "string" || this.token.type === "num" ||
       this.isName("null") || this.isName("true") || this.isName("false")) {
@@ -359,7 +367,8 @@ export const withTypeScript = Base => class extends Base {
     while (!this.is(")")) {
       const start = this.token.start;
       const rest = this.eat("...");
-      const name = this.isName("this") && this.peek().value === ":" ? this.identifierName() : this.bindingIdentifierLoose();
+      const receiver = this.isName("this") && this.peek().value === ":";
+      const name = receiver ? this.identifierName() : this.parseBindingTarget();
       const optional = !rest && this.eat("?");
       const annotation = this.parseTypeAnnotation();
       if (!annotation) this.unexpected("Expected a signature parameter annotation");
@@ -377,6 +386,17 @@ export const withTypeScript = Base => class extends Base {
     this.expect("=>");
     const returnType = this.parseReturnType();
     return this.finish({ type: "TSFunctionType", typeParameters, params, returnType }, start);
+  }
+
+  parseTypeConstructor(abstract) {
+    const start = this.token.start;
+    if (abstract) this.expect("abstract");
+    this.expect("new");
+    const typeParameters = this.parseTypeParameters();
+    const params = this.parseTypeSignatureParameters();
+    this.expect("=>");
+    const returnType = this.parseType();
+    return this.finish({ type: "TSConstructorType", abstract, typeParameters, params, returnType }, start);
   }
 
   isTypeReservedName() {
@@ -504,27 +524,54 @@ export const withTypeScript = Base => class extends Base {
     const start = this.token.start;
     this.expect("{");
     const members = [];
-    while (!this.is("}")) {
-      const memberStart = this.token.start;
-      const readonly = this.isName("readonly") && (["name", "string", "num"].includes(this.peek().type) || this.peek().value === "[") && this.eat("readonly");
-      if (this.is("[")) {
-        members.push(this.parseTypeIndexSignature(memberStart, readonly));
-        continue;
-      }
-      const key = this.parsePropertyName();
-      if (key.computed) this.unexpected("Computed type members are outside this TypeScript grammar");
-      const optional = this.eat("?");
-      const typeParameters = this.parseTypeParameters();
-      const params = typeParameters || this.is("(") ? this.parseTypeSignatureParameters() : null;
-      const annotation = this.parseTypeAnnotation({ returnPosition: Boolean(params) });
-      if (!annotation) this.unexpected("Expected a type member annotation");
-      this.expectTypeMemberSeparator();
-      const member = { type: params ? "TSMethodSignature" : "TSPropertySignature", key: key.key, readonly, optional, annotation };
-      if (params) Object.assign(member, { params, typeParameters });
-      members.push(this.finish(member, memberStart));
-    }
+    while (!this.is("}")) members.push(this.parseTypeMember());
     this.expect("}");
     return this.finish({ type: "TSTypeLiteral", members }, start);
+  }
+
+  parseTypeMember() {
+    const start = this.token.start;
+    const constructor = this.isName("new") && ["(", "<"].includes(this.peek().value);
+    if (constructor || this.is("(") || this.is("<")) {
+      if (constructor) this.advance();
+      const typeParameters = this.parseTypeParameters();
+      const params = this.parseTypeSignatureParameters();
+      const annotation = this.parseTypeAnnotation({ returnPosition: !constructor });
+      if (!annotation) this.unexpected("Expected a signature return type");
+      this.expectTypeMemberSeparator();
+      return this.finish({ type: constructor ? "TSConstructSignature" : "TSCallSignature", typeParameters, params, annotation }, start);
+    }
+    const readonly = this.isName("readonly") && this.isTypeMemberNameAhead() && this.eat("readonly");
+    const indexSignature = this.is("[") && this.probe(() => {
+      this.advance();
+      if (this.token.type !== "name") return false;
+      this.advance();
+      return this.is(":");
+    });
+    if (indexSignature) return this.parseTypeIndexSignature(start, readonly);
+    let accessor = null;
+    if ((this.isName("get") || this.isName("set")) && this.isTypeMemberNameAhead()) {
+      accessor = this.token.value;
+      this.advance();
+    }
+    const { key, computed } = this.parsePropertyName();
+    const optional = this.eat("?");
+    if (accessor && optional) this.unexpected("Unexpected optional marker on accessor");
+    const typeParameters = this.parseTypeParameters();
+    const params = accessor || typeParameters || this.is("(") ? this.parseTypeSignatureParameters() : null;
+    const annotation = this.parseTypeAnnotation({ returnPosition: Boolean(params) });
+    if (!annotation && accessor !== "set") this.unexpected("Expected a type member annotation");
+    this.expectTypeMemberSeparator();
+    const member = { type: params ? "TSMethodSignature" : "TSPropertySignature", key, computed, readonly, optional };
+    if (accessor) member.kind = accessor;
+    if (params) Object.assign(member, { typeParameters, params });
+    member.annotation = annotation;
+    return this.finish(member, start);
+  }
+
+  isTypeMemberNameAhead() {
+    const next = this.peek();
+    return !next.newlineBefore && (["name", "string", "num"].includes(next.type) || next.type === "punct" && next.value === "[");
   }
 
   parseTypeIndexSignature(start, readonly) {

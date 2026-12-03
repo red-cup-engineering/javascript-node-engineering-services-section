@@ -731,7 +731,7 @@ class Parser {
         if (this.eat(":")) {
           value = this.parseBindingElement();
         } else {
-          if (key.type !== "Identifier") this.unexpected();
+          if (key.type !== "Identifier" || this.typescript && this.isReservedIdentifier(key.name)) this.unexpected();
           shorthand = true;
           value = { type: "Identifier", name: key.name, start: key.start, end: key.end };
           if (this.eat("=")) {
@@ -940,13 +940,14 @@ class Parser {
     const optional = this.typescript && this.eat("?");
     if (this.is("(") || this.typescript && this.is("<")) {
       const isConstructor = !isStatic && !computed && ((key.type === "Identifier" && key.name === "constructor") || (key.type === "Literal" && key.value === "constructor"));
-      if (isConstructor && optional) this.unexpected("Expected a constructor without an optional marker");
+      if (optional && (isConstructor || kind !== "method")) this.unexpected("Unexpected optional marker on constructor or accessor");
       const value = this.parseMethodValue(isAsync, generator, { allowSignature: true, allowParameterProperty: isConstructor });
       const method = { type: "MethodDefinition", key, computed, value, kind: isConstructor ? "constructor" : kind, static: isStatic };
       if (optional) method.optional = true;
       if (modifiers?.length) method.modifiers = modifiers;
       return this.finish(method, start);
     }
+    if (this.typescript && kind !== "method") this.unexpected("Expected an accessor signature");
     const definite = this.typescript && !optional && !this.token.newlineBefore && this.eat("!");
     const typeAnnotation = this.typescript ? this.parseTypeAnnotation() : null;
     let value = null;
@@ -1627,6 +1628,9 @@ class Parser {
       const meta = { type: "Identifier", name: "new", start, end: start + 3 };
       const property = this.identifierName();
       return this.finish({ type: "MetaProperty", meta, property }, start);
+    }
+    if (this.typescript && (this.is("<") || this.isName("import") && this.peek().value === "(")) {
+      this.unexpected("Expected a constructor expression");
     }
     let callee = this.parseExpressionAtom();
     callee = this.parseSubscripts(callee, false);

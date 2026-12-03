@@ -125,6 +125,7 @@ class Scanner {
       } else if (ch === "/" && text[this.pos + 1] === "*") {
         const start = this.pos;
         const close = text.indexOf("*/", start + 2);
+        if (close < 0 && this.typescript) fail(text, text.length, "'*/' expected.", "ERR_TYPED_COMMENT");
         if (close < 0) fail(text, start, "Unterminated comment");
         const body = text.slice(start + 2, close);
         if (LINE_TERMINATOR.test(body)) newline = true;
@@ -138,7 +139,7 @@ class Scanner {
   }
 
   /** Read the next token. `/` is always read as a punctuator; the parser rescans a regex. */
-  next() {
+  next(previousToken = null) {
     const newlineBefore = this.skipSpace();
     const text = this.text;
     const start = this.pos;
@@ -152,7 +153,9 @@ class Scanner {
       return this.readTemplate(start, newlineBefore, false);
     }
     if (ch === '"' || ch === "'") return this.readString(start, ch, newlineBefore);
-    if (isDigit(code) || (ch === "." && isDigit(text.charCodeAt(start + 1)))) return this.readNumber(start, newlineBefore);
+    if (isDigit(code) || (ch === "." && isDigit(text.charCodeAt(start + 1)))) {
+      return this.readNumber(start, newlineBefore, previousToken?.type === "punct" && previousToken.value === "-");
+    }
     if (ch === "#" && start + 1 < text.length && (isIdStart(text[start + 1]) || text[start + 1] === "\\")) {
       this.pos = start + 1;
       const name = this.readWord();
@@ -203,9 +206,34 @@ class Scanner {
     return word;
   }
 
-  readUnicodeEscapeBody() {
+  readHexEscape(digits, malformed, typedString) {
+    const hex = this.text.slice(this.pos, this.pos + digits);
+    const valid = /^[0-9a-fA-F]*/u.exec(hex)[0];
+    if (valid.length !== digits) {
+      if (typedString) fail(this.text, this.pos + valid.length, "Hexadecimal digit expected.", "ERR_TYPED_LITERAL");
+      fail(this.text, this.pos, malformed);
+    }
+    this.pos += digits;
+    return String.fromCharCode(Number.parseInt(hex, 16));
+  }
+
+  readUnicodeEscapeBody(typedString = false) {
     const text = this.text;
     if (text[this.pos] === "{") {
+      if (typedString) {
+        const start = this.pos + 1;
+        const hex = /^[0-9a-fA-F]*/u.exec(text.slice(start))[0];
+        const close = start + hex.length;
+        if (!hex) fail(text, start, "Hexadecimal digit expected.", "ERR_TYPED_LITERAL");
+        const point = Number.parseInt(hex, 16);
+        if (point > 0x10ffff) {
+          fail(text, start, "An extended Unicode escape value must be between 0x0 and 0x10FFFF inclusive.", "ERR_TYPED_LITERAL");
+        }
+        if (close === text.length) fail(text, close, "Unexpected end of text.", "ERR_TYPED_LITERAL");
+        if (text[close] !== "}") fail(text, close, "Unterminated Unicode escape sequence.", "ERR_TYPED_LITERAL");
+        this.pos = close + 1;
+        return String.fromCodePoint(point);
+      }
       const close = text.indexOf("}", this.pos);
       if (close < 0) fail(text, this.pos, "Invalid Unicode escape");
       const digits = text.slice(this.pos + 1, close);
@@ -214,59 +242,85 @@ class Scanner {
       this.pos = close + 1;
       return String.fromCodePoint(point);
     }
-    const hex = text.slice(this.pos, this.pos + 4);
-    if (!/^[0-9a-fA-F]{4}$/u.test(hex)) fail(text, this.pos, "Invalid Unicode escape");
-    this.pos += 4;
-    return String.fromCharCode(Number.parseInt(hex, 16));
+    return this.readHexEscape(4, "Invalid Unicode escape", typedString);
   }
 
-  readNumber(start, newlineBefore) {
+  readNumber(start, newlineBefore, afterMinus) {
     const text = this.text;
     let pos = start;
     let bigint = false;
-    const numericDigits = (pattern, required = true) => {
+    const numericDigits = (pattern, missingDigit = null) => {
       const begin = pos;
       while (pos < text.length) {
         if (text[pos] === "_") {
-          if (pos === begin || !pattern.test(text[pos + 1] ?? "")) fail(text, pos, "Invalid numeric separator");
+          if (this.typescript) {
+            if (pos > begin && text[pos - 1] === "_") {
+              fail(text, pos, "Multiple consecutive numeric separators are not permitted.", "ERR_TYPED_LITERAL");
+            }
+            if (pos === begin || !pattern.test(text[pos + 1] ?? "") && text[pos + 1] !== "_") {
+              fail(text, pos, "Numeric separators are not allowed here.", "ERR_TYPED_LITERAL");
+            }
+          } else if (pos === begin || !pattern.test(text[pos + 1] ?? "")) {
+            fail(text, pos, "Invalid numeric separator");
+          }
         } else if (!pattern.test(text[pos])) {
           break;
         }
         pos += 1;
       }
-      if (required && pos === begin) fail(text, pos, "Expected number digits");
+      if (missingDigit && pos === begin) {
+        if (this.typescript) fail(text, pos, missingDigit, "ERR_TYPED_LITERAL");
+        fail(text, pos, "Expected number digits");
+      }
     };
     if (text[pos] === "0" && /[xXoObB]/u.test(text[pos + 1] ?? "")) {
       const kind = text[pos + 1].toLowerCase();
       pos += 2;
-      numericDigits(kind === "x" ? /[0-9a-fA-F]/u : kind === "o" ? /[0-7]/u : /[01]/u);
+      if (kind === "x") numericDigits(/[0-9a-fA-F]/u, "Hexadecimal digit expected.");
+      else if (kind === "o") numericDigits(/[0-7]/u, "Octal digit expected.");
+      else numericDigits(/[01]/u, "Binary digit expected.");
       if (text[pos] === "n") { bigint = true; pos += 1; }
     } else {
       if (text[start] === "0" && text[start + 1] === "_") {
         if (this.typescript) fail(text, start + 1, "Numeric separators are not allowed here.", "ERR_TYPED_LITERAL");
         fail(text, start + 1, "Invalid numeric separator");
       }
-      if (this.typescript && text[start] === "0" && isDigit(text.charCodeAt(start + 1))) {
+      const leadingZeros = this.typescript && text[start] === "0" && isDigit(text.charCodeAt(start + 1));
+      if (leadingZeros) {
         const digits = /^[0-9]+/u.exec(text.slice(start))[0];
         if (/^0[0-7]+$/u.test(digits)) {
-          fail(text, start, `Octal literals are not allowed. Use the syntax '0o${digits.slice(1).replace(/^0+(?=.)/u, "")}'.`, "ERR_TYPED_LITERAL");
+          const suggestion = (afterMinus ? "-" : "") + "0o" + digits.slice(1).replace(/^0+(?=.)/u, "");
+          fail(text, start - Number(afterMinus), `Octal literals are not allowed. Use the syntax '${suggestion}'.`, "ERR_TYPED_LITERAL");
         }
-        fail(text, start, "Decimals with leading zeros are not allowed.", "ERR_TYPED_LITERAL");
-      }
-      numericDigits(/[0-9]/u, false);
-      let decimal = false;
-      if (text[pos] === ".") {
-        decimal = true;
-        pos += 1;
-        numericDigits(/[0-9]/u, false);
-      }
-      if (text[pos] === "e" || text[pos] === "E") {
-        decimal = true;
-        pos += 1;
-        if (text[pos] === "+" || text[pos] === "-") pos += 1;
+        pos += digits.length;
+      } else {
         numericDigits(/[0-9]/u);
       }
-      if (!decimal && text[pos] === "n") { bigint = true; pos += 1; }
+      const fraction = text[pos] === ".";
+      if (fraction) {
+        pos += 1;
+        numericDigits(/[0-9]/u);
+      }
+      const exponent = text[pos] === "e" || text[pos] === "E";
+      if (exponent) {
+        pos += 1;
+        if (text[pos] === "+" || text[pos] === "-") pos += 1;
+        numericDigits(/[0-9]/u, "Digit expected.");
+      }
+      if (leadingZeros) fail(text, start, "Decimals with leading zeros are not allowed.", "ERR_TYPED_LITERAL");
+      if (!fraction && !exponent && text[pos] === "n") {
+        bigint = true;
+        pos += 1;
+      }
+      const following = text.codePointAt(pos);
+      if (this.typescript && following !== undefined && isIdStart(String.fromCodePoint(following))) {
+        const afterSuffix = text.codePointAt(pos + 1);
+        if (text[pos] === "n" && (afterSuffix === undefined || !isIdContinue(String.fromCodePoint(afterSuffix))) && text[pos + 1] !== "\\") {
+          const detail = exponent && !fraction ? "A bigint literal cannot use exponential notation." : "A bigint literal must be an integer.";
+          fail(text, start, detail, "ERR_TYPED_LITERAL");
+        }
+        fail(text, pos, "An identifier or keyword cannot immediately follow a numeric literal.", "ERR_TYPED_LITERAL");
+      }
     }
     if (isIdStart(text[pos])) fail(text, pos, "Identifier directly after number");
     this.pos = pos;
@@ -283,6 +337,9 @@ class Scanner {
 
   readEscape(inTemplate) {
     const text = this.text;
+    if (this.typescript && this.pos === text.length) {
+      fail(text, this.pos, "Unexpected end of text.", "ERR_TYPED_LITERAL");
+    }
     const ch = text[this.pos];
     this.pos += 1;
     switch (ch) {
@@ -299,17 +356,15 @@ class Scanner {
         }
         return "\0";
       case "x": {
-        const hex = text.slice(this.pos, this.pos + 2);
-        if (!/^[0-9a-fA-F]{2}$/u.test(hex)) { if (inTemplate) return null; fail(text, this.pos, "Invalid hexadecimal escape"); }
-        this.pos += 2;
-        return String.fromCharCode(Number.parseInt(hex, 16));
+        if (inTemplate && !/^[0-9a-fA-F]{2}$/u.test(text.slice(this.pos, this.pos + 2))) return null;
+        return this.readHexEscape(2, "Invalid hexadecimal escape", this.typescript && !inTemplate);
       }
       case "u": {
         if (inTemplate) {
           const save = this.pos;
           try { return this.readUnicodeEscapeBody(); } catch { this.pos = save; return null; }
         }
-        return this.readUnicodeEscapeBody();
+        return this.readUnicodeEscapeBody(this.typescript);
       }
       case "\r":
         if (text[this.pos] === "\n") this.pos += 1;
@@ -341,7 +396,10 @@ class Scanner {
     let value = "";
     let legacy = false;
     for (;;) {
-      if (this.pos >= text.length) fail(text, start, "Unterminated string");
+      if (this.pos >= text.length) {
+        if (this.typescript) fail(text, this.pos, "Unterminated string literal.", "ERR_TYPED_LITERAL");
+        fail(text, start, "Unterminated string");
+      }
       const ch = text[this.pos];
       if (ch === quote) { this.pos += 1; break; }
       if (ch === "\\") {
@@ -361,7 +419,10 @@ class Scanner {
         value += decoded;
         continue;
       }
-      if (ch === "\n" || ch === "\r") fail(text, this.pos, "Unterminated string");
+      if (ch === "\n" || ch === "\r") {
+        if (this.typescript) fail(text, this.pos, "Unterminated string literal.", "ERR_TYPED_LITERAL");
+        fail(text, this.pos, "Unterminated string");
+      }
       value += ch;
       this.pos += 1;
     }
@@ -376,7 +437,10 @@ class Scanner {
     let invalid = false;
     const chunkStart = this.pos;
     for (;;) {
-      if (this.pos >= text.length) fail(text, start, "Unterminated template");
+      if (this.pos >= text.length) {
+        if (this.typescript) fail(text, this.pos, "Unterminated template literal.", "ERR_TYPED_LITERAL");
+        fail(text, start, "Unterminated template");
+      }
       const ch = text[this.pos];
       if (ch === "`") {
         const raw = text.slice(chunkStart, this.pos);
@@ -411,7 +475,11 @@ class Scanner {
     let pos = start + 1;
     let inClass = false;
     for (;;) {
-      if (pos >= text.length || LINE_TERMINATOR.test(text[pos])) fail(text, start, "Unterminated regular expression");
+      if (pos >= text.length || LINE_TERMINATOR.test(text[pos])
+        || this.typescript && text[pos] === "\\" && LINE_TERMINATOR.test(text[pos + 1] ?? "")) {
+        if (this.typescript) fail(text, start, "Unterminated regular expression literal.", "ERR_TYPED_LITERAL");
+        fail(text, start, "Unterminated regular expression");
+      }
       const ch = text[pos];
       if (ch === "\\") { pos += 2; continue; }
       if (ch === "[") inClass = true;
@@ -455,12 +523,12 @@ class Parser {
   advance() {
     this.lastEnd = this.token.end;
     this.tokens.push(this.token);
-    this.token = this.scanner.next();
+    this.token = this.scanner.next(this.token);
   }
 
   peek() {
     const state = this.scanner.state();
-    const token = this.scanner.next();
+    const token = this.scanner.next(this.token);
     this.scanner.restore(state);
     return token;
   }
@@ -1660,6 +1728,7 @@ class Parser {
         return this.identifierName();
       }
       case "punct":
+        if (this.typescript && token.value === "@") return this.parseDecoratedClass(true, false);
         if (this.typescript && !this.jsx && token.value === "<") {
           this.advance();
           const typeAnnotation = this.parseType();

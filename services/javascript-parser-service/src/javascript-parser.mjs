@@ -518,6 +518,9 @@ class Parser {
         case "interface":
           if (this.isTypeDeclarationAhead()) return this.parseInterface();
           break;
+        case "namespace": case "module":
+          if (this.typescript && this.isModuleDeclarationAhead()) return this.parseModuleDeclaration();
+          break;
         case "declare": case "abstract": {
           const declaration = this.typescript && this.parseModifiedDeclaration();
           if (declaration) return declaration;
@@ -618,13 +621,13 @@ class Parser {
     return this.finish({ type: "ExpressionStatement", expression }, start);
   }
 
-  parseBlock() {
+  parseBlock(allowModuleDeclarations = false) {
     const start = this.token.start;
     this.expect("{");
     const body = [];
     while (!this.is("}")) {
       if (this.token.type === "eof") this.unexpected();
-      body.push(this.parseStatement());
+      body.push(this.parseStatement(allowModuleDeclarations));
     }
     this.advance();
     return this.finish({ type: "BlockStatement", body }, start);
@@ -1083,6 +1086,7 @@ class Parser {
     this.advance();
     const typeOnly = this.typescript && this.isName("type") && ["*", "{"].includes(this.peek().value);
     if (typeOnly) this.advance();
+    if (this.typescript && (this.is("=") || this.isName("as"))) return this.parseTypeScriptExport(start);
     if (this.typescript && this.isName("import")) {
       const declaration = this.parseImport();
       if (declaration.type !== "TSImportEqualsDeclaration") this.unexpected("Expected an import assignment after export");

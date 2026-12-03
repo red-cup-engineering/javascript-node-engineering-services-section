@@ -196,6 +196,40 @@ test("enums and return predicates preserve initializer and annotation evidence",
   assert.equal(arrow.declarations[0].init.returnType.typeAnnotation.typeAnnotation.source.value, "validation");
 });
 
+test("module declarations separate package requests from names and internal aliases", () => {
+  const source = `declare module "ambient" {
+      import type { Shape } from "types";
+      export function build(): import("output").Shape;
+    }
+    namespace Samples.Nested {
+      export import Factory = require("factory");
+      export import Alias = Factory.Named;
+    }
+    declare global { interface Root { value: import("root").Value; } }
+    export as namespace API;
+    export = require("implementation");`;
+  const program = parseTypeScript(source);
+  const [ambient, namespace, global, exportName, assignment] = program.body;
+  assert.equal(ambient.declare, true);
+  assert.equal(ambient.id.value, "ambient");
+  assert.equal(ambient.body.type, "TSModuleBlock");
+  assert.equal(namespace.id.right.name, "Nested");
+  assert.equal(namespace.body.body[0].declaration.source.value, "factory");
+  assert.equal(namespace.body.body[1].declaration.source, null);
+  assert.equal(namespace.body.body[1].declaration.moduleReference.right.name, "Named");
+  assert.equal(global.id, null);
+  assert.equal(global.kind, "global");
+  assert.equal(exportName.type, "TSNamespaceExportDeclaration");
+  assert.equal(exportName.name.name, "API");
+  assert.equal(assignment.type, "TSExportAssignment");
+  assert.equal(assignment.expression.arguments[0].value, "implementation");
+  const evidence = [];
+  walkJavaScript(program, node => {
+    if (node.source) evidence.push(source.slice(node.source.start, node.source.end));
+  });
+  assert.deepEqual(evidence, ['"types"', '"output"', '"factory"', '"root"']);
+});
+
 test("TypeScript refuses incomplete declarations and unsupported grammar for compatibility", () => {
   for (const source of [
     "type Broken = Box<;",
@@ -203,7 +237,12 @@ test("TypeScript refuses incomplete declarations and unsupported grammar for com
     "interface Broken { field: }",
     "import Broken = require();",
     "type Missing = import().Member;",
-    "namespace Compatibility { export const value = 1; }",
+    "@decorator class Compatibility {}",
+    'namespace Broken { export import Alias = Old.default; }',
+    'declare global interface Bad {}',
+    'export as namespace;',
+    'function bad(this: Type = current): Type;',
+
     "enum Broken { One =, Two }",
     "const invalid = enum();",
     "class Broken { constructor(private this: string) {} }",

@@ -34,9 +34,11 @@ The supported grammar includes type aliases, interfaces, ordinary type
 annotations, typed functions and arrows, common generic and compound types,
 generic calls, index signatures, assertions, import type attributes, and JSX
 tag type arguments. Class heritage, typed fields and methods, constructor
-parameter properties, and common ambient declarations retain their type nodes. Mapped types, named tuple members, inferred type parameters,
-and template literal types preserve dependency-bearing type nodes. Syntax
-outside this profile, such as enums and namespaces, can be handled by a
+parameter properties, and common ambient declarations retain their type nodes.
+Mapped types, named tuple members, inferred type parameters, template literal
+types, and return predicates preserve dependency-bearing type nodes. Enum
+initializers participate in the same tree walk as other value expressions.
+Syntax outside this profile, such as namespaces, can be handled by a
 compatibility parser when this entrypoint raises `SyntaxError`. This parser
 does not perform type checking. Use the TypeScript syntax tree for source
 reading and extraction. The JavaScript lexical binding and module evidence APIs

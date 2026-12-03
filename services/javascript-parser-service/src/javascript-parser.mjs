@@ -469,8 +469,10 @@ class Parser {
     return this.finish({ type: "Identifier", name }, start);
   }
 
+  isReservedIdentifier(name) { return KEYWORDS.has(name) || this.typescript && name === "enum"; }
+
   bindingIdentifier() {
-    if (this.token.type !== "name" || (KEYWORDS.has(this.token.value) && !this.isContextualBinding())) this.unexpected("Expected an identifier");
+    if (this.token.type !== "name" || (this.isReservedIdentifier(this.token.value) && !this.isContextualBinding())) this.unexpected("Expected an identifier");
     return this.identifierName();
   }
 
@@ -479,7 +481,7 @@ class Parser {
   isIdentifierReference() {
     if (this.token.type !== "name") return false;
     const name = this.token.value;
-    if (KEYWORDS.has(name)) return false;
+    if (this.isReservedIdentifier(name)) return false;
     if (name === "yield" && this.inGenerator) return false;
     if (name === "await" && this.inAsync) return false;
     return true;
@@ -521,7 +523,13 @@ class Parser {
           if (declaration) return declaration;
           break;
         }
-        case "var": case "const": return this.parseVariableStatement();
+        case "enum":
+          if (this.isTypeDeclarationAhead()) return this.parseEnum();
+          break;
+        case "const":
+          if (this.typescript && this.peek().value === "enum") return this.parseEnum(true);
+          return this.parseVariableStatement();
+        case "var": return this.parseVariableStatement();
         case "let": {
           const next = this.peek();
           if (next.type === "name" && !["in", "instanceof"].includes(next.value) || next.value === "[" || next.value === "{") return this.parseVariableStatement();
@@ -669,7 +677,7 @@ class Parser {
   }
 
   bindingIdentifierLoose() {
-    if (this.token.type !== "name" || (KEYWORDS.has(this.token.value))) this.unexpected("Expected a binding name");
+    if (this.token.type !== "name" || this.isReservedIdentifier(this.token.value)) this.unexpected("Expected a binding name");
     return this.identifierName();
   }
 
@@ -830,7 +838,7 @@ class Parser {
     this.inGenerator = generator;
     const typeParameters = this.typescript ? this.parseTypeParameters() : null;
     const params = this.parseParams(allowParameterProperty);
-    const returnType = this.typescript ? this.parseTypeAnnotation() : null;
+    const returnType = this.typescript ? this.parseTypeAnnotation({ returnPosition: true }) : null;
     let body = null;
     if (this.typescript && allowSignature && !this.is("{") && (this.is(";") || this.canInsertSemicolon())) this.semicolon();
     else body = this.parseBlock();
@@ -1048,7 +1056,7 @@ class Parser {
           let local;
           if (this.eat("as")) local = this.typescript ? this.bindingIdentifier() : this.identifierName();
           else {
-            if (this.typescript && (imported.type !== "Identifier" || KEYWORDS.has(imported.name))) {
+            if (this.typescript && (imported.type !== "Identifier" || this.isReservedIdentifier(imported.name))) {
               this.unexpected("Expected a local name after as");
             }
             local = { ...imported };
@@ -1260,8 +1268,8 @@ class Parser {
     let returnType;
     if (this.is("(")) {
       params = this.parseParams();
-      if (this.typescript) returnType = this.parseTypeAnnotation();
-    } else params = [this.identifierName()];
+      if (this.typescript) returnType = this.parseTypeAnnotation({ returnPosition: true });
+    } else params = [this.typescript ? this.bindingIdentifierLoose() : this.identifierName()];
     this.expect("=>");
     this.inFunction = true;
     let body;
@@ -1577,7 +1585,7 @@ class Parser {
           }
           default: break;
         }
-        if (KEYWORDS.has(token.value)) this.unexpected();
+        if (this.isReservedIdentifier(token.value)) this.unexpected();
         return this.identifierName();
       }
       case "punct":

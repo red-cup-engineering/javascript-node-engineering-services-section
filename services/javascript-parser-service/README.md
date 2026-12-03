@@ -33,8 +33,9 @@ from runtime imports. `walkJavaScript` traverses both type and runtime nodes.
 The supported grammar includes type aliases, interfaces, ordinary type
 annotations, typed functions and arrows, common generic and compound types,
 generic calls, index signatures, assertions, import type attributes, and JSX
-tag type arguments. Syntax outside this profile, such as enums, namespaces,
-and mapped types, can be handled by a
+tag type arguments. Mapped types, named tuple members, inferred type parameters,
+and template literal types preserve dependency-bearing type nodes. Syntax
+outside this profile, such as enums and namespaces, can be handled by a
 compatibility parser when this entrypoint raises `SyntaxError`. This parser
 does not perform type checking. Use the TypeScript syntax tree for source
 reading and extraction. The JavaScript lexical binding and module evidence APIs

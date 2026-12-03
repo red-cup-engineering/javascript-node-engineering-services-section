@@ -35,6 +35,8 @@ annotations, typed functions and arrows, common generic and compound types,
 generic calls, index signatures, assertions, import type attributes, and JSX
 tag type arguments. Class heritage, typed fields and methods, constructor
 parameter properties, and common ambient declarations retain their type nodes.
+Object types support computed members, accessor signatures, and call and
+construct signatures with declarations of destructured parameters.
 Mapped types, named tuple members, inferred type parameters, template literal
 types, and return predicates preserve dependency-bearing type nodes. Enum
 initializers participate in the same tree walk as other value expressions.

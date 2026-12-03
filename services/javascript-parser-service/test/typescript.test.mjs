@@ -230,6 +230,37 @@ test("module declarations separate package requests from names and internal alia
   assert.deepEqual(evidence, ['"types"', '"output"', '"factory"', '"root"']);
 });
 
+test("computed object type members and construct signatures retain their nested requests", () => {
+  const text = `declare type Compare = -1 | 0 | 1;
+    interface Sender {
+      [Symbol.iterator](): import("iterator").State;
+      get [Symbol.toStringTag](): import("tag").Value;
+      set message(data: import("setter").Message);
+      (args: import("caller").Input): import("caller").Output;
+      new<T extends import("constraints").Args>(args: T): import("constructor").Value;
+    }
+    type Factory = abstract new ({ command }: import("command").Input) => import("factory").Output;`;
+  const program = parseTypeScript(text);
+  const [numeric, iface, factory] = program.body;
+  assert.equal(numeric.declare, true);
+  assert.equal(numeric.typeAnnotation.types[0].literal.operator, "-");
+  const [iterator, getter, setter, callable, constructor] = iface.body.members;
+  assert.equal(iterator.computed, true);
+  assert.equal(iterator.key.type, "MemberExpression");
+  assert.equal(getter.kind, "get");
+  assert.equal(setter.kind, "set");
+  assert.equal(callable.type, "TSCallSignature");
+  assert.equal(constructor.type, "TSConstructSignature");
+  assert.equal(factory.typeAnnotation.type, "TSConstructorType");
+  assert.equal(factory.typeAnnotation.abstract, true);
+  assert.equal(factory.typeAnnotation.params[0].name.type, "ObjectPattern");
+  const evidence = [];
+  walkJavaScript(program, node => {
+    if (node.type === "TSImportType") evidence.push(node.source.value);
+  });
+  assert.deepEqual(evidence, ["iterator", "tag", "setter", "caller", "caller", "constraints", "constructor", "command", "factory"]);
+});
+
 test("TypeScript refuses incomplete declarations and unsupported grammar for compatibility", () => {
   for (const source of [
     "type Broken = Box<;",
@@ -248,6 +279,11 @@ test("TypeScript refuses incomplete declarations and unsupported grammar for com
     "class Broken { constructor(private this: string) {} }",
     "function broken(x: unknown): asserts x is ;",
     "type Broken = this<string>;",
+    "type Broken = +1;",
+    "class Broken { get payload!: unknown; }",
+    "interface Broken { get field?(): unknown; }",
+    'const x = new import("example");',
+    'type Broken = abstract new ({ new }: Props) => Props;',
     "type Mapped = { [K keyof Keys]: Keys[K] };",
     "type Mapped = { [K in Keys]+: Keys[K] };",
     "interface Modifier<in\nT> {}",

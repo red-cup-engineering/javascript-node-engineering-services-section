@@ -138,6 +138,43 @@ test("utility type syntax retains dependencies in substitutions, keys and tuple 
   assert.deepEqual(requests, ['"keys"', '"head"', '"tail"', '"constraint"', '`fallback`', '"template"']);
 });
 
+test("typed class members, heritage and ambient signatures retain source references", () => {
+  const text = `export declare function read<T>(value: import("value").Input): typeof import("output").read;
+    export declare const route: import("route").Value;
+    export default abstract class Reader<T> extends Base<import("base").Type<T>> implements Mapper<import("mapper").Type<T>> {
+      static { load("setup"); }
+      private readonly data!: import("data").Type;
+      constructor(public readonly options: import("options").Type) {}
+      abstract render<Q>(view: Q): import("render").Type<Q>;
+      retry?(args: import("retry").Args): T
+      update<V>(value: V): T { return load<import("load").Type<V>>("runtime"); }
+    }
+    const holder = { handle<U>(input: import("handler").Type<U>): U { return input; } };`;
+  const program = parseTypeScript(text);
+  const [fn, variable, declaration] = program.body;
+  assert.equal(fn.declaration.type, "TSFunctionSignatureDeclaration");
+  assert.equal(fn.declaration.declare, true);
+  assert.equal(variable.declaration.declare, true);
+  const cls = declaration.declaration;
+  assert.equal(cls.abstract, true);
+  assert.equal(cls.superTypeArguments[0].source.value, "base");
+  assert.equal(cls.implements[0].typeArguments[0].source.value, "mapper");
+  const [staticBlock, field, constructor, render, retry, method] = cls.body.body;
+  assert.equal(staticBlock.type, "StaticBlock");
+  assert.equal(field.definite, true);
+  assert.deepEqual(field.modifiers, ["private", "readonly"]);
+  assert.equal(constructor.value.params[0].type, "TSParameterProperty");
+  assert.deepEqual(constructor.value.params[0].modifiers, ["public", "readonly"]);
+  assert.equal(render.value.type, "TSMethodSignatureFunction");
+  assert.equal(retry.optional, true);
+  assert.equal(method.value.body.type, "BlockStatement");
+  const sources = [];
+  walkJavaScript(program, node => {
+    if (node.type === "TSImportType") sources.push(node.source.value);
+  });
+  assert.deepEqual(sources, ["value", "output", "route", "base", "mapper", "data", "options", "render", "retry", "load", "handler"]);
+});
+
 test("TypeScript refuses incomplete declarations and unsupported grammar for compatibility", () => {
   for (const source of [
     "type Broken = Box<;",
@@ -151,6 +188,10 @@ test("TypeScript refuses incomplete declarations and unsupported grammar for com
     "interface Modifier<in\nT> {}",
     "interface Modifier<const const T> {}",
     "interface Modifier<in out extends Constraint> {}",
+    "interface Modifier<private extends Constraint> {}",
+    "declare function default(value: string): void;",
+    "class Broken { constructor?(value: string) {} }",
+    "class Broken extends Base implements default {}",
     "const ambiguous = value < <Generic<Foo>> (input);",
     "const ambiguous = value < Generic < Foo > as > input;",
     'interface\nThing { field: import("schema").Value; }',

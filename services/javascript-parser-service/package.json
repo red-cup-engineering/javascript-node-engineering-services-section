@@ -1,6 +1,6 @@
 {
   "name": "@red-cup-engineering/javascript-parser-service",
-  "version": "0.2.6-dev.0",
+  "version": "0.2.7-dev.0",
   "description": "Parse JavaScript modules into a syntax tree and walk it, with no dependencies.",
   "type": "module",
   "license": "MIT",

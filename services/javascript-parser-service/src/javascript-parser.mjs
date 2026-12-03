@@ -516,6 +516,11 @@ class Parser {
         case "interface":
           if (this.isTypeDeclarationAhead()) return this.parseInterface();
           break;
+        case "declare": case "abstract": {
+          const declaration = this.typescript && this.parseModifiedDeclaration();
+          if (declaration) return declaration;
+          break;
+        }
         case "var": case "const": return this.parseVariableStatement();
         case "let": {
           const next = this.peek();
@@ -811,29 +816,34 @@ class Parser {
     this.expect("function");
     const generator = this.eat("*");
     let id = null;
-    if (this.token.type === "name" && !this.is("(")) id = this.identifierName();
+    if (this.token.type === "name") id = this.typescript ? this.bindingIdentifierLoose() : this.identifierName();
     else if (isStatement && !allowAnonymous) this.unexpected("Expected a function name");
-    const rest = this.parseFunctionRest(isAsync, generator);
-    return this.finish({ type: isStatement ? "FunctionDeclaration" : "FunctionExpression", id, expression: false, generator, async: isAsync, ...rest }, start);
+    const rest = this.parseFunctionRest(isAsync, generator, { allowSignature: isStatement });
+    const type = !rest.body ? "TSFunctionSignatureDeclaration" : isStatement ? "FunctionDeclaration" : "FunctionExpression";
+    return this.finish({ type, id, expression: false, generator, async: isAsync, ...rest }, start);
   }
 
-  parseFunctionRest(isAsync, generator) {
+  parseFunctionRest(isAsync, generator, { allowSignature = false, allowParameterProperty = false } = {}) {
     const saved = [this.inFunction, this.inAsync, this.inGenerator];
     this.inFunction = true;
     this.inAsync = isAsync;
     this.inGenerator = generator;
     const typeParameters = this.typescript ? this.parseTypeParameters() : null;
-    const params = this.parseParams();
+    const params = this.parseParams(allowParameterProperty);
     const returnType = this.typescript ? this.parseTypeAnnotation() : null;
-    const body = this.parseBlock();
+    let body = null;
+    if (this.typescript && allowSignature && !this.is("{") && (this.is(";") || this.canInsertSemicolon())) this.semicolon();
+    else body = this.parseBlock();
     [this.inFunction, this.inAsync, this.inGenerator] = saved;
-    const rest = { params, body };
+    const rest = {};
     if (typeParameters) rest.typeParameters = typeParameters;
+    rest.params = params;
     if (returnType) rest.returnType = returnType;
+    rest.body = body;
     return rest;
   }
 
-  parseParams() {
+  parseParams(allowParameterProperty = false) {
     this.expect("(");
     const params = [];
     while (!this.is(")")) {
@@ -844,7 +854,7 @@ class Parser {
         if (this.typescript) this.parseParameterType(argument, false);
         params.push(this.finish({ type: "RestElement", argument }, start));
       } else {
-        params.push(this.typescript ? this.parseTypedParameter() : this.parseBindingElement());
+        params.push(this.typescript ? this.parseTypedParameter(allowParameterProperty) : this.parseBindingElement());
       }
       if (!this.is(")")) this.expect(",");
     }
@@ -855,10 +865,19 @@ class Parser {
   parseClass(start, isStatement, allowAnonymous = false) {
     this.expect("class");
     let id = null;
-    if (this.token.type === "name" && !this.is("extends") && !this.is("{")) id = this.identifierName();
+    if (this.token.type === "name" && !this.is("extends") && !(this.typescript && this.is("implements"))) {
+      id = this.typescript ? this.bindingIdentifierLoose() : this.identifierName();
+    }
     else if (isStatement && !allowAnonymous) this.unexpected("Expected a class name");
+    const typeParameters = this.typescript ? this.parseTypeParameters() : null;
     // ClassHeritage is a LeftHandSideExpression, including constructor factories.
-    const superClass = this.eat("extends") ? this.parseSubscripts(this.parseExpressionAtom(), true) : null;
+    let superClass = null;
+    if (this.eat("extends")) {
+      if (this.typescript && this.isName("implements")) this.unexpected("Expected a base class expression");
+      superClass = this.parseSubscripts(this.parseExpressionAtom(), true);
+    }
+    const superTypeArguments = this.typescript && superClass && this.is("<") ? this.parseTypeArguments() : null;
+    const implementations = this.typescript && this.eat("implements") ? this.parseTypeHeritage("TSClassImplements") : null;
     const bodyStart = this.token.start;
     this.expect("{");
     const body = [];
@@ -868,29 +887,37 @@ class Parser {
     }
     this.advance();
     const classBody = this.finish({ type: "ClassBody", body }, bodyStart);
-    return this.finish({ type: isStatement ? "ClassDeclaration" : "ClassExpression", id, superClass, body: classBody }, start);
+    const node = { type: isStatement ? "ClassDeclaration" : "ClassExpression", id };
+    if (typeParameters) node.typeParameters = typeParameters;
+    node.superClass = superClass;
+    if (superTypeArguments) node.superTypeArguments = superTypeArguments;
+    if (implementations) node.implements = implementations;
+    node.body = classBody;
+    return this.finish(node, start);
   }
 
   parseClassMember() {
     const start = this.token.start;
-    let isStatic = false;
+    const modifiers = this.typescript ? this.parseClassModifiers() : null;
+    let isStatic = modifiers?.includes("static") ?? false;
     let kind = "method";
     let isAsync = false;
     let generator = false;
     const modifierFollows = () => {
       const next = this.peek();
-      return !(next.type === "punct" && ["(", "=", ";", "}"].includes(next.value)) && !next.newlineBefore;
+      const terminators = this.typescript ? ["(", "=", ";", "}", ":", "?", "!", "<"] : ["(", "=", ";", "}"];
+      return !(next.type === "punct" && terminators.includes(next.value)) && !next.newlineBefore;
     };
-    if (this.isName("static") && modifierFollows()) {
+    if (!this.typescript && this.isName("static") && modifierFollows()) {
       this.advance();
       isStatic = true;
-      if (this.is("{")) {
-        const saved = [this.inFunction, this.inAsync, this.inGenerator];
-        this.inFunction = true; this.inAsync = false; this.inGenerator = false;
-        const block = this.parseBlock();
-        [this.inFunction, this.inAsync, this.inGenerator] = saved;
-        return this.finish({ type: "StaticBlock", body: block.body }, start);
-      }
+    }
+    if (isStatic && this.is("{")) {
+      const saved = [this.inFunction, this.inAsync, this.inGenerator];
+      this.inFunction = true; this.inAsync = false; this.inGenerator = false;
+      const block = this.parseBlock();
+      [this.inFunction, this.inAsync, this.inGenerator] = saved;
+      return this.finish({ type: "StaticBlock", body: block.body }, start);
     }
     if (this.isName("async") && modifierFollows() && !this.peek().newlineBefore) { this.advance(); isAsync = true; }
     if (this.eat("*")) generator = true;
@@ -899,11 +926,18 @@ class Parser {
       this.advance();
     }
     const { key, computed } = this.parsePropertyName(true);
-    if (this.is("(")) {
+    const optional = this.typescript && this.eat("?");
+    if (this.is("(") || this.typescript && this.is("<")) {
       const isConstructor = !isStatic && !computed && ((key.type === "Identifier" && key.name === "constructor") || (key.type === "Literal" && key.value === "constructor"));
-      const value = this.parseMethodValue(isAsync, generator);
-      return this.finish({ type: "MethodDefinition", key, computed, value, kind: isConstructor ? "constructor" : kind, static: isStatic }, start);
+      if (isConstructor && optional) this.unexpected("Expected a constructor without an optional marker");
+      const value = this.parseMethodValue(isAsync, generator, { allowSignature: true, allowParameterProperty: isConstructor });
+      const method = { type: "MethodDefinition", key, computed, value, kind: isConstructor ? "constructor" : kind, static: isStatic };
+      if (optional) method.optional = true;
+      if (modifiers?.length) method.modifiers = modifiers;
+      return this.finish(method, start);
     }
+    const definite = this.typescript && !optional && !this.token.newlineBefore && this.eat("!");
+    const typeAnnotation = this.typescript ? this.parseTypeAnnotation() : null;
     let value = null;
     if (this.eat("=")) {
       const saved = [this.inFunction, this.inAsync, this.inGenerator, this.inClassField];
@@ -912,13 +946,19 @@ class Parser {
       [this.inFunction, this.inAsync, this.inGenerator, this.inClassField] = saved;
     }
     this.semicolon();
-    return this.finish({ type: "PropertyDefinition", key, computed, value, static: isStatic }, start);
+    const field = { type: "PropertyDefinition", key, computed, value, static: isStatic };
+    if (optional) field.optional = true;
+    if (definite) field.definite = true;
+    if (typeAnnotation) field.typeAnnotation = typeAnnotation;
+    if (modifiers?.length) field.modifiers = modifiers;
+    return this.finish(field, start);
   }
 
-  parseMethodValue(isAsync, generator) {
+  parseMethodValue(isAsync, generator, options) {
     const start = this.token.start;
-    const rest = this.parseFunctionRest(isAsync, generator);
-    return this.finish({ type: "FunctionExpression", id: null, expression: false, generator, async: isAsync, ...rest }, start);
+    const rest = this.parseFunctionRest(isAsync, generator, options);
+    const type = rest.body ? "FunctionExpression" : "TSMethodSignatureFunction";
+    return this.finish({ type, id: null, expression: false, generator, async: isAsync, ...rest }, start);
   }
 
   parsePropertyName(allowPrivate = false) {
@@ -1061,6 +1101,10 @@ class Parser {
         declaration = this.parseFunction(declarationStart, true, true, true);
       } else if (this.isName("class")) {
         declaration = this.parseClass(declarationStart, true, true);
+      } else if (this.typescript && this.isName("abstract") && this.peek().value === "class" && !this.peek().newlineBefore) {
+        this.advance();
+        declaration = this.parseClass(declarationStart, true, true);
+        declaration.abstract = true;
       } else {
         declaration = this.parseAssignment(false);
         this.semicolon();
@@ -1635,7 +1679,7 @@ class Parser {
       this.advance();
     }
     const { key, computed } = this.parsePropertyName();
-    if (this.is("(")) {
+    if (this.is("(") || this.typescript && this.is("<")) {
       const value = this.parseMethodValue(isAsync, generator);
       return this.finish({ type: "Property", key, value, kind, method: kind === "init", shorthand: false, computed }, start);
     }

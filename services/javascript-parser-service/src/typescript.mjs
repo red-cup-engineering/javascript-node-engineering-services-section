@@ -1,5 +1,9 @@
 // Type grammar for the source parser. Keep type nodes separate from runtime
 // expressions so clients can distinguish dependency evidence from execution.
+const TYPE_CLASS_MODIFIERS = new Set(["abstract", "accessor", "declare", "override", "private", "protected", "public", "readonly", "static"]);
+const TYPE_PARAMETER_PROPERTY_MODIFIERS = new Set(["override", "private", "protected", "public", "readonly"]);
+const AMBIENT_DECLARATIONS = new Set(["abstract", "class", "const", "function", "let", "var"]);
+
 export const withTypeScript = Base => class extends Base {
   consumeTypeOnlyImportModifier() {
     if (!this.isName("type")) return false;
@@ -44,13 +48,43 @@ export const withTypeScript = Base => class extends Base {
     if (typeAnnotation) parameter.typeAnnotation = typeAnnotation;
   }
 
-  parseTypedParameter() {
+  parseTypedParameter(allowParameterProperty) {
     const start = this.token.start;
+    const modifiers = allowParameterProperty ? this.parseClassModifiers(true) : [];
     const left = this.parseBindingTarget();
     this.parseParameterType(left, true);
-    if (!this.eat("=")) return left;
-    const right = this.parseAssignment(false);
-    return this.finish({ type: "AssignmentPattern", left, right }, start);
+    let parameter = left;
+    if (this.eat("=")) {
+      const right = this.parseAssignment(false);
+      parameter = this.finish({ type: "AssignmentPattern", left, right }, left.start);
+    }
+    return modifiers.length ? this.finish({ type: "TSParameterProperty", parameter, modifiers }, start) : parameter;
+  }
+
+  parseClassModifiers(parameter = false) {
+    const names = parameter ? TYPE_PARAMETER_PROPERTY_MODIFIERS : TYPE_CLASS_MODIFIERS;
+    const modifiers = [];
+    while (this.token.type === "name" && names.has(this.token.value)) {
+      const next = this.peek();
+      const propertyFollows = !parameter && (["privateName", "string", "num"].includes(next.type)
+        || next.type === "punct" && (["[", "*"].includes(next.value) || this.isName("static") && next.value === "{"));
+      if (next.newlineBefore || next.type !== "name" && !propertyFollows) break;
+      modifiers.push(this.token.value);
+      this.advance();
+    }
+    return modifiers;
+  }
+
+  parseModifiedDeclaration() {
+    const next = this.peek();
+    const { start, value: modifier } = this.token;
+    if (next.newlineBefore || (modifier === "abstract" ? next.value !== "class" : !AMBIENT_DECLARATIONS.has(next.value))) return null;
+    this.advance();
+    const declaration = this.parseStatement();
+    if (!declaration.type.endsWith("Declaration")) this.unexpected("Expected a declaration after a TypeScript modifier");
+    declaration.start = start;
+    declaration[modifier] = true;
+    return declaration;
   }
 
   probe(read) {
@@ -327,6 +361,8 @@ export const withTypeScript = Base => class extends Base {
         modifiers.push(this.token.value);
         this.advance();
       }
+      if (this.token.type === "name" && (TYPE_CLASS_MODIFIERS.has(this.token.value) || this.isName("async"))
+        && this.peek().value === "extends") this.unexpected("Expected a type parameter after the modifier");
       const name = this.bindingIdentifierLoose();
       const constraint = this.eat("extends") ? this.parseType(false) : null;
       const defaultType = this.eat("=") ? this.parseType() : null;
@@ -479,16 +515,22 @@ export const withTypeScript = Base => class extends Base {
     this.expect("interface");
     const id = this.bindingIdentifierLoose();
     const typeParameters = this.parseTypeParameters();
-    const heritage = [];
-    if (this.eat("extends")) {
-      do {
-        const start = this.token.start;
-        const expression = this.parseTypeName();
-        const typeArguments = this.is("<") ? this.parseTypeArguments() : null;
-        heritage.push(this.finish({ type: "TSInterfaceHeritage", expression, typeArguments }, start));
-      } while (this.eat(","));
-    }
+    const heritage = this.eat("extends") ? this.parseTypeHeritage("TSInterfaceHeritage") : [];
     const body = this.parseTypeBody();
     return this.finish({ type: "TSInterfaceDeclaration", id, typeParameters, heritage, body }, start);
+  }
+
+  parseTypeHeritage(type) {
+    const heritage = [];
+    do {
+      const start = this.token.start;
+      if (this.isTypeReservedName() || this.isName("implements") || this.isName("import") || this.isName("this")) {
+        this.unexpected("Expected a heritage type name");
+      }
+      const expression = this.parseTypeName();
+      const typeArguments = this.is("<") ? this.parseTypeArguments() : null;
+      heritage.push(this.finish({ type, expression, typeArguments }, start));
+    } while (this.eat(","));
+    return heritage;
   }
 };

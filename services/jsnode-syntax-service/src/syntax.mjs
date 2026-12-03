@@ -5,6 +5,9 @@ import { lineColumnOf, parseJavaScript, walkJavaScript } from "@red-cup-engineer
 import { readJavaScriptModuleExportNames } from "@red-cup-engineering/javascript-parser-service/module-export-names";
 import { readJavaScriptModuleRequestSites } from "@red-cup-engineering/javascript-parser-service/module-reference-sites";
 import { applyExactSourceEdits } from "@red-cup-engineering/computer-code-engineering-services-section/exact-source-edits";
+import { admittedProgram, languageOf, requireFileName } from "@red-cup-engineering/jsnode-runtime-module-request-service/source-program";
+
+export { readJsnodeRuntimeModuleRequests } from "@red-cup-engineering/jsnode-runtime-module-request-service";
 
 const OPERATION_SOURCE_PATH = /^(?:src|scripts)\/[a-z][a-z0-9-]*\.mjs$/u;
 
@@ -103,51 +106,6 @@ function jsdocInclusiveSlice(program, node, text) {
   return text.slice(start, node.end);
 }
 
-function languageOf(fileName) {
-  if (/\.json$/iu.test(fileName)) return "json";
-  return "js";
-}
-
-function requireFileName(fileName) {
-  if (typeof fileName !== "string" || fileName === "") throw new TypeError("file name must be a non-empty string");
-}
-
-function withFileName(error, fileName) {
-  if (!(error instanceof SyntaxError) || error.line === undefined) return error;
-  const located = new SyntaxError(`${fileName}:${error.line}:${error.column}: ${error.message.replace(/ \(\d+:\d+\)$/u, "")}`);
-  located.pos = error.pos;
-  located.line = error.line;
-  located.column = error.column;
-  return located;
-}
-
-/** Parse JavaScript (or, for a `.json` name, one JSON value) into an ESTree tree. */
-function admittedProgram(text, fileName) {
-  if (typeof text !== "string") throw new TypeError("source text must be a string");
-  requireFileName(fileName);
-  if (/\.(?:[cm]?tsx?|jsx)$/iu.test(fileName)) throw new SyntaxError(`${fileName}: TypeScript and JSX are not JavaScript; the house parses JavaScript only`);
-  try {
-    if (languageOf(fileName) === "json") {
-      JSON.parse(text);
-      const wrapped = parseJavaScript(`(${text})`, { sourceType: "script" });
-      const shift = (node) => { node.start = Math.max(0, node.start - 1); node.end = Math.min(text.length, node.end - 1); };
-      walkJavaScript(wrapped, (node) => { shift(node); });
-      for (const token of wrapped.tokens) shift(token);
-      wrapped.tokens = wrapped.tokens.slice(1, -1);
-      wrapped.start = 0;
-      wrapped.end = text.length;
-      return wrapped;
-    }
-    return parseJavaScript(text);
-  } catch (error) {
-    if (error instanceof SyntaxError && error.line === undefined && languageOf(fileName) === "json") {
-      const located = new SyntaxError(`${fileName}: ${error.message}`);
-      throw located;
-    }
-    throw withFileName(error, fileName);
-  }
-}
-
 function sourceDigest(text) {
   if (typeof text !== "string") throw new TypeError("source text must be a string");
   return sha256Digest(text);
@@ -206,15 +164,6 @@ export function readJsnodeTokens(text, fileName) {
   return Object.freeze({ source: readJsnodeSourceRecord(text, fileName), diagnostics: Object.freeze([]), tokens: Object.freeze(tokens) });
 }
 
-function literalRequest(kind, node) {
-  if (!node || node.type !== "Literal" || typeof node.value !== "string") return Object.freeze({ kind, specifier: null, start: null, end: null });
-  return Object.freeze({ kind, specifier: node.value, start: node.start, end: node.end });
-}
-
-function isRequireCall(node) {
-  return node.type === "CallExpression" && node.callee.type === "Identifier" && node.callee.name === "require" && node.arguments.length > 0;
-}
-
 const REQUEST_KINDS = Object.freeze({ import: "static-import", "dynamic-import": "dynamic-import", require: "commonjs-require" });
 
 /** Read every static import/re-export, dynamic import, and CommonJS require.
@@ -234,36 +183,6 @@ export function visitJsnodeSyntax(text, fileName, visit) {
   if (typeof visit !== "function") throw new TypeError("JSNode syntax visitor must be a function");
   const program = admittedProgram(text, fileName);
   walkJavaScript(program, (node, parent) => (node === program ? true : visit(node, parent)));
-}
-
-const FUNCTION_TYPES = new Set(["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"]);
-
-/** Read runtime-module edges with the same lexical try/catch qualification
- * used by release materialization. Function bodies intentionally leave an
- * enclosing try boundary because they execute later. */
-export function readJsnodeRuntimeModuleRequests(text, fileName) {
-  const program = admittedProgram(text, fileName);
-  const requests = [];
-  const visit = (node, guarded) => {
-    if ((node.type === "ImportDeclaration" || node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") && node.source) {
-      requests.push(Object.freeze({ kind: "import", specifier: node.source.value }));
-    } else if (node.type === "ImportExpression") {
-      const request = literalRequest("dynamic-import", node.source);
-      requests.push(Object.freeze({ kind: request.kind, specifier: request.specifier }));
-    } else if (isRequireCall(node)) {
-      const request = literalRequest("require", node.arguments[0]);
-      requests.push(Object.freeze({ kind: request.kind, specifier: request.specifier, guarded }));
-    }
-    const crossesFunction = FUNCTION_TYPES.has(node.type);
-    walkJavaScript(node, (child) => {
-      if (child === node) return true;
-      const insideTry = node.type === "TryStatement" && child === node.block && node.handler !== null;
-      visit(child, !crossesFunction && (guarded || insideTry));
-      return false;
-    });
-  };
-  for (const statement of program.body) visit(statement, false);
-  return Object.freeze(requests);
 }
 
 /** Read locally enumerable exports. `hasStarExport` prevents a caller from

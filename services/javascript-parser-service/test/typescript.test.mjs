@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { parseJavaScript, parseJsx, parseTypeScript, walkJavaScript } from "../src/javascript-parser.mjs";
+
+test("TypeScript module forms preserve the request kind and exact UTF-16 source spans", () => {
+  const source = `// 🛰
+    import type { Contract as Key } from "schema";
+    import type Default from 'default';
+    import { type Nested, type as value } from "mixed";
+    import type * as Names from "names";
+    import Legacy = require("legacy");
+    export import Other = require('other');
+    export { type Tool as API } from "api";
+    export type * as all from "more";
+    export type Holder<T = typeof import("types").Module> = import('holder').Export<T>;`;
+  const program = parseTypeScript(source);
+  const modules = [];
+  walkJavaScript(program, node => {
+    if (node.source) {
+      const { start, end, value } = node.source;
+      modules.push([node.type, value]);
+      assert.equal(source.slice(start, end), node.source.raw);
+      assert.equal(start, source.indexOf(node.source.raw));
+    }
+  });
+  assert.deepEqual(modules, [
+    ["ImportDeclaration", "schema"], ["ImportDeclaration", "default"],
+    ["ImportDeclaration", "mixed"], ["ImportDeclaration", "names"],
+    ["TSImportEqualsDeclaration", "legacy"], ["TSImportEqualsDeclaration", "other"],
+    ["ExportNamedDeclaration", "api"], ["ExportAllDeclaration", "more"],
+    ["TSImportType", "types"], ["TSImportType", "holder"],
+  ]);
+  assert.equal(program.body[0].importKind, "type");
+  assert.equal(program.body[2].specifiers[0].importKind, "type");
+  assert.equal(program.body[2].specifiers[1].importKind, undefined);
+  assert.equal(program.body[6].specifiers[0].exportKind, "type");
+  assert.equal(program.body[7].exportKind, "type");
+});
+
+test("types nest across scanner shift tokens without consuming expression operators", () => {
+  const source = `interface Store<T = import("default").T> extends Base<T> {
+    readonly values?: Map<string, Array<T>>;
+    get<S>(name: S): import("result").Result<S>;
+  }
+  type Select<T> = T extends string ? keyof import("branch").A : [number, boolean?];
+  type FunctionType = (key: import("args").K) => typeof import("return").Value;
+  function work<T>(data: T, ...extras: T[]): T {
+    const value: Wrapper<Wrapper<T>>=read<T>(data);
+    const maybe = helpers.resolve?.<T>("request");
+    const constructor = new Maker<Wrapper<T>>("value");
+    const typed = read<import("access").Lookup> as T;
+    if (1 < 2) return value! as T;
+    return data satisfies T;
+  }`;
+  const program = parseTypeScript(source);
+  const [, conditional, signature, declaration] = program.body;
+  assert.equal(conditional.typeAnnotation.type, "TSConditionalType");
+  assert.equal(signature.typeAnnotation.type, "TSFunctionType");
+  assert.equal(declaration.returnType.type, "TSTypeAnnotation");
+  const tokens = program.tokens.filter(token => token.value === ">" || token.value === ">>" || token.value === "=>");
+  for (const token of tokens) assert.equal(source.slice(token.start, token.end), token.value);
+  assert.equal(tokens.filter(token => token.value === ">>").length, 0);
+  const [, maybe, constructor, typed, compare, assertion] = declaration.body.body;
+  assert.equal(maybe.declarations[0].init.expression.typeArguments.length, 1);
+  assert.equal(constructor.declarations[0].init.type, "NewExpression");
+  assert.equal(typed.declarations[0].init.expression.type, "TSInstantiationExpression");
+  assert.equal(compare.test.operator, "<");
+  assert.equal(compare.consequent.argument.expression.type, "TSNonNullExpression");
+  assert.equal(assertion.argument.type, "TSSatisfiesExpression");
+  assert.equal(parseTypeScript("const v = a >> 1;").body[0].declarations[0].init.operator, ">>");
+  assert.equal(parseTypeScript("const v = <A>B;").body[0].declarations[0].init.type, "TSTypeAssertion");
+});
+
+test("typed JSX arrows preserve JSX ambiguity and speculative lexical state", () => {
+  const source = `const view = <T, /* hint */>(items: T[]): JSX.Element =>
+    <T title="label">{items.map((item: T) => <p>{import("items")}</p>)}</T>;`;
+  const program = parseTypeScript(source, { jsx: true });
+  assert.deepEqual(program.comments.map(comment => comment.value), [" hint "]);
+  const visited = [];
+  walkJavaScript(program, node => visited.push(node.type));
+  assert.equal(visited.filter(type => type === "ArrowFunctionExpression").length, 2);
+  assert.equal(visited.filter(type => type === "JSXElement").length, 2);
+  assert.equal(visited.filter(type => type === "ImportExpression").length, 1);
+  assert.throws(() => parseTypeScript("const v = <T>(x: T) => x;", { jsx: true }), SyntaxError);
+  assert.throws(() => parseJsx(source), SyntaxError);
+  assert.throws(() => parseJavaScript("const value: string = 'types';"), SyntaxError);
+});
+
+test("typed JSX tags and import type attributes share the source scanner", () => {
+  const text = `interface Names { readonly [name: string]: import("data", { with: { type: "json" } }).M }
+    const View = <Data<import("carrier").Model<Row>>> {/* saved */}
+      <Detail<Record<Row>> value={import("rows")}/>
+    </Data>;`;
+  const program = parseTypeScript(text, { jsx: true });
+  assert.deepEqual(program.comments.map(comment => comment.value), [" saved "]);
+  const entry = program.body[0].body.members[0];
+  assert.equal(entry.type, "TSIndexSignature");
+  assert.equal(entry.readonly, true);
+  assert.deepEqual(entry.annotation.typeAnnotation.options.attributeClause.attributes.map(a => [a.key.name, a.value.value]), [["type", "json"]]);
+  const tags = [], sites = [];
+  walkJavaScript(program, node => {
+    if (node.type === "JSXOpeningElement") tags.push([node.name.name, node.typeArguments.length]);
+    if (node.source) sites.push(node.source.value);
+  });
+  assert.deepEqual(tags, [["Data", 1], ["Detail", 1]]);
+  assert.deepEqual(sites, ["data", "carrier", "rows"]);
+  assert(program.tokens.every((token, index) => index === 0 || token.start >= program.tokens[index - 1].end));
+  assert.throws(() => parseJsx(text), SyntaxError);
+});
+
+test("TypeScript refuses incomplete declarations and unsupported grammar for compatibility", () => {
+  for (const source of [
+    "type Broken = Box<;",
+    "const name: = 'text';",
+    "interface Broken { field: }",
+    "import Broken = require();",
+    "type Missing = import().Member;",
+    "enum Compatibility { Value = 1 }",
+    "type Mapped = { [K in keyof Keys]: Keys[K] };",
+    "const ambiguous = value < <Generic<Foo>> (input);",
+    "const ambiguous = value < Generic < Foo > as > input;",
+    'interface\nThing { field: import("schema").Value; }',
+    'type Imported = import("schema").Value\n<T>;',
+    'import type { default } from "schema";',
+    'type Imported = import("schema", { with: { type: "json" } },).Value;',
+  ]) {
+    assert.throws(() => parseTypeScript(source), (error) => error instanceof SyntaxError && Number.isInteger(error.pos), source);
+  }
+});

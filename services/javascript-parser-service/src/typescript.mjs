@@ -1,0 +1,423 @@
+// Type grammar for the source parser. Keep type nodes separate from runtime
+// expressions so clients can distinguish dependency evidence from execution.
+export const withTypeScript = Base => class extends Base {
+  consumeTypeOnlyImportModifier() {
+    if (!this.isName("type")) return false;
+    const next = this.peek();
+    if (next.type === "name" && next.value !== "from" || next.value === "{" || next.value === "*") {
+      this.advance();
+      return true;
+    }
+    return false;
+  }
+
+  consumeTypeOnlySpecifierModifier() {
+    if (!this.isName("type")) return false;
+    const next = this.peek();
+    if (next.value === "as") {
+      const isRespecified = this.probe(() => {
+        this.advance();
+        this.advance();
+        return this.is("as") || this.is("}") || this.is(",");
+      });
+      if (!isRespecified) return false;
+    } else if (next.type !== "name" && next.type !== "string") {
+      return false;
+    }
+    this.advance();
+    return true;
+  }
+
+  parseImportEquals(start, id, typeOnly) {
+    this.expect("require");
+    this.expect("(");
+    const source = this.parseModuleSource();
+    this.expect(")");
+    this.semicolon();
+    return this.finish({ type: "TSImportEqualsDeclaration", id, source, importKind: typeOnly ? "type" : "value" }, start);
+  }
+
+  parseParameterType(parameter, allowOptional) {
+    const optional = allowOptional && this.eat("?");
+    const typeAnnotation = this.parseTypeAnnotation();
+    if (optional) parameter.optional = true;
+    if (typeAnnotation) parameter.typeAnnotation = typeAnnotation;
+  }
+
+  parseTypedParameter() {
+    const start = this.token.start;
+    const left = this.parseBindingTarget();
+    this.parseParameterType(left, true);
+    if (!this.eat("=")) return left;
+    const right = this.parseAssignment(false);
+    return this.finish({ type: "AssignmentPattern", left, right }, start);
+  }
+
+  probe(read) {
+    const state = this.scanner.state();
+    const { token, lastEnd, inFunction, inAsync, inGenerator, inClassField } = this;
+    const tokenCount = this.tokens.length;
+    const commentCount = this.scanner.comments.length;
+    try {
+      return read();
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return false;
+    } finally {
+      this.scanner.restore(state);
+      Object.assign(this, { token, lastEnd, inFunction, inAsync, inGenerator, inClassField });
+      this.tokens.length = tokenCount;
+      for (const comment of this.scanner.comments.splice(commentCount)) this.scanner.commentSeen.delete(comment.start);
+    }
+  }
+
+  typedArrowLookahead = new Map();
+
+  isTypedArrowAhead() {
+    if (!this.is("(") && !this.is("<") && !this.isName("async")) return false;
+    const key = `${this.token.start}:${this.inAsync}:${this.inGenerator}:${this.inClassField}`;
+    if (this.typedArrowLookahead.has(key)) return this.typedArrowLookahead.get(key);
+    const result = this.probe(() => {
+      if (this.eat("async") && this.token.newlineBefore) return false;
+      if (this.is("<")) {
+        const params = this.parseTypeParameters();
+        // In TSX a single bare type parameter can begin a JSX element.
+        if (this.jsx && params.length === 1 && !params[0].constraint && !params[0].defaultType
+          && this.tokens.at(-2)?.value !== ",") return false;
+      }
+      if (!this.is("(")) return false;
+      this.parseParams();
+      this.parseTypeAnnotation();
+      return this.is("=>") && !this.token.newlineBefore;
+    });
+    this.typedArrowLookahead.set(key, result);
+    return result;
+  }
+
+  expressionAfterTypeArguments() {
+    if (!this.is("<")) return null;
+    return this.probe(() => {
+      this.parseTypeArguments();
+      if (this.is("(")) return "call";
+      if (this.token.type === "template" && this.token.opening) return "tag";
+      if (this.isName("as") || this.isName("satisfies") || this.token.type === "eof"
+        || this.is(")") || this.is("]") || this.is("}") || this.is(";") || this.is(",")) return "instantiation";
+      return false;
+    });
+  }
+
+  parseTypeAssertion(start, expression, operator) {
+    let typeAnnotation;
+    if (operator === "as" && this.isName("const")) {
+      const typeStart = this.token.start;
+      this.advance();
+      typeAnnotation = this.finish({ type: "TSConstType" }, typeStart);
+    } else {
+      typeAnnotation = this.parseType();
+    }
+    return this.finish({ type: operator === "as" ? "TSAsExpression" : "TSSatisfiesExpression", expression, typeAnnotation }, start);
+  }
+
+  readJsxTypeArguments(start) {
+    const state = this.scanner.state();
+    const token = this.token;
+    this.scanner.pos = start;
+    try {
+      this.token = this.scanner.next();
+      const typeArguments = this.parseTypeArguments();
+      return { typeArguments, end: this.lastEnd };
+    } finally {
+      this.token = token;
+      this.scanner.restore(state);
+    }
+  }
+
+  isTypeClose() {
+    return this.token.type === "punct" && this.token.value.startsWith(">");
+  }
+
+  expectTypeClose() {
+    if (!this.isTypeClose()) this.unexpected('Expected ">"');
+    if (!this.is(">")) {
+      const { start } = this.token;
+      this.token = { ...this.token, value: ">", end: start + 1 };
+      this.scanner.pos = start + 1;
+    }
+    this.advance();
+  }
+
+  parseType(allowConditional = true) {
+    const start = this.token.start;
+    const checkType = this.parseTypeList("|", "TSUnionType", () =>
+      this.parseTypeList("&", "TSIntersectionType", () => this.parsePostfixType()));
+    if (!allowConditional || this.token.newlineBefore || !this.eat("extends")) return checkType;
+    const extendsType = this.parseType(false);
+    this.expect("?");
+    const trueType = this.parseType();
+    this.expect(":");
+    const falseType = this.parseType();
+    return this.finish({ type: "TSConditionalType", checkType, extendsType, trueType, falseType }, start);
+  }
+
+  parseTypeList(operator, type, read) {
+    const start = this.token.start;
+    const leading = this.eat(operator);
+    const first = read();
+    if (!leading && !this.is(operator)) return first;
+    const types = [first];
+    while (this.eat(operator)) types.push(read());
+    return this.finish({ type, types }, start);
+  }
+
+  parsePostfixType() {
+    const start = this.token.start;
+    let base = this.parsePrimaryType();
+    while (!this.token.newlineBefore && this.eat("[")) {
+      if (this.eat("]")) {
+        base = this.finish({ type: "TSArrayType", elementType: base }, start);
+      } else {
+        const indexType = this.parseType();
+        this.expect("]");
+        base = this.finish({ type: "TSIndexedAccessType", objectType: base, indexType }, start);
+      }
+    }
+    return base;
+  }
+
+  parsePrimaryType() {
+    const start = this.token.start;
+    if (this.isName("import")) return this.parseImportType();
+    if (this.eat("typeof")) {
+      const expression = this.isName("import") ? this.parseImportType() : this.parseTypeName();
+      const typeArguments = !this.token.newlineBefore && this.is("<") ? this.parseTypeArguments() : null;
+      return this.finish({ type: "TSTypeQuery", expression, typeArguments }, start);
+    }
+    if (this.isName("keyof") || this.isName("readonly") || this.isName("unique")) {
+      const operator = this.token.value;
+      this.advance();
+      const typeAnnotation = this.parsePostfixType();
+      return this.finish({ type: "TSTypeOperator", operator, typeAnnotation }, start);
+    }
+    if (this.is("(") || this.is("<")) {
+      if (this.isTypeFunctionAhead()) return this.parseTypeFunction();
+    }
+    if (this.eat("(")) {
+      const typeAnnotation = this.parseType();
+      this.expect(")");
+      return this.finish({ type: "TSParenthesizedType", typeAnnotation }, start);
+    }
+    if (this.is("{")) return this.parseTypeBody();
+    if (this.eat("[")) {
+      const elementTypes = [];
+      while (!this.is("]")) {
+        const elementStart = this.token.start;
+        const rest = this.eat("...");
+        const element = this.parseType();
+        if (rest) elementTypes.push(this.finish({ type: "TSRestType", typeAnnotation: element }, elementStart));
+        else if (this.eat("?")) elementTypes.push(this.finish({ type: "TSOptionalType", typeAnnotation: element }, elementStart));
+        else elementTypes.push(element);
+        if (!this.eat(",")) break;
+      }
+      this.expect("]");
+      return this.finish({ type: "TSTupleType", elementTypes }, start);
+    }
+    if (this.token.type === "string" || this.token.type === "num" ||
+      this.isName("null") || this.isName("true") || this.isName("false")) {
+      const literal = this.parseExpressionAtom();
+      return this.finish({ type: "TSLiteralType", literal }, start);
+    }
+    if (this.token.type !== "name" || this.isTypeReservedName()) this.unexpected("Expected a type");
+    const typeName = this.parseTypeName();
+    const typeArguments = !this.token.newlineBefore && this.is("<") ? this.parseTypeArguments() : null;
+    return this.finish({ type: "TSTypeReference", typeName, typeArguments }, start);
+  }
+
+  isTypeFunctionAhead() {
+    return this.probe(() => {
+      this.parseTypeParameters();
+      this.parseTypeSignatureParameters();
+      return this.is("=>");
+    });
+  }
+
+  parseTypeSignatureParameters() {
+    this.expect("(");
+    const params = [];
+    while (!this.is(")")) {
+      const start = this.token.start;
+      const rest = this.eat("...");
+      const name = this.bindingIdentifierLoose();
+      const optional = !rest && this.eat("?");
+      const annotation = this.parseTypeAnnotation();
+      if (!annotation) this.unexpected("Expected a signature parameter annotation");
+      params.push(this.finish({ type: "TSSignatureParameter", name, rest, optional, annotation }, start));
+      if (!this.eat(",")) break;
+    }
+    this.expect(")");
+    return params;
+  }
+
+  parseTypeFunction() {
+    const start = this.token.start;
+    const typeParameters = this.parseTypeParameters();
+    const params = this.parseTypeSignatureParameters();
+    this.expect("=>");
+    const returnType = this.parseType();
+    return this.finish({ type: "TSFunctionType", typeParameters, params, returnType }, start);
+  }
+
+  isTypeReservedName() {
+    return /^(?:break|case|catch|class|const|continue|debugger|default|delete|do|else|export|extends|finally|for|function|if|in|infer|instanceof|new|return|super|switch|throw|try|var|while|with)$/u.test(this.token.value);
+  }
+
+  parseTypeName() {
+    let name = this.identifierName();
+    while (this.eat(".")) {
+      const right = this.identifierName();
+      name = this.finish({ type: "TSQualifiedName", left: name, right }, name.start);
+    }
+    return name;
+  }
+
+  parseTypeArguments() {
+    this.expect("<");
+    const args = [];
+    do {
+      args.push(this.parseType());
+    } while (this.eat(",") && !this.isTypeClose());
+    this.expectTypeClose();
+    return args;
+  }
+
+  parseTypeParameters() {
+    if (!this.eat("<")) return null;
+    const params = [];
+    do {
+      const start = this.token.start;
+      const name = this.bindingIdentifierLoose();
+      const constraint = this.eat("extends") ? this.parseType(false) : null;
+      const defaultType = this.eat("=") ? this.parseType() : null;
+      params.push(this.finish({ type: "TSTypeParameter", name, constraint, defaultType }, start));
+    } while (this.eat(",") && !this.isTypeClose());
+    this.expectTypeClose();
+    return params;
+  }
+
+  parseImportType() {
+    const start = this.token.start;
+    this.expect("import");
+    this.expect("(");
+    const source = this.parseModuleSource();
+    const options = this.eat(",") ? this.parseImportTypeOptions() : null;
+    this.expect(")");
+    const qualifier = this.eat(".") ? this.parseTypeName() : null;
+    const typeArguments = !this.token.newlineBefore && this.is("<") ? this.parseTypeArguments() : null;
+    return this.finish({ type: "TSImportType", source, options, qualifier, typeArguments }, start);
+  }
+
+  parseImportTypeOptions() {
+    const start = this.token.start;
+    this.expect("{");
+    const keyStart = this.token.start;
+    if (!this.isName("with") && !this.isName("assert")) this.unexpected("Expected import type attributes");
+    const keyword = this.identifierName();
+    this.expect(":");
+    this.expect("{");
+    const attributes = [];
+    while (!this.is("}")) {
+      const attrStart = this.token.start;
+      const key = this.moduleExportName();
+      this.expect(":");
+      const value = this.parseModuleSource();
+      attributes.push(this.finish({ type: "ImportAttribute", key, value }, attrStart));
+      if (!this.eat(",")) break;
+    }
+    this.expect("}");
+    const attributeClause = this.finish({ type: "TSImportTypeAttributeClause", keyword, attributes }, keyStart);
+    this.eat(",");
+    this.expect("}");
+    return this.finish({ type: "TSImportTypeOptions", attributeClause }, start);
+  }
+
+  parseTypeBody() {
+    const start = this.token.start;
+    this.expect("{");
+    const members = [];
+    while (!this.is("}")) {
+      const memberStart = this.token.start;
+      const readonly = this.isName("readonly") && (["name", "string", "num"].includes(this.peek().type) || this.peek().value === "[") && this.eat("readonly");
+      if (this.is("[")) {
+        members.push(this.parseTypeIndexSignature(memberStart, readonly));
+        continue;
+      }
+      const key = this.parsePropertyName();
+      if (key.computed) this.unexpected("Computed type members are outside this TypeScript grammar");
+      const optional = this.eat("?");
+      const typeParameters = this.parseTypeParameters();
+      const params = typeParameters || this.is("(") ? this.parseTypeSignatureParameters() : null;
+      const annotation = this.parseTypeAnnotation();
+      if (!annotation) this.unexpected("Expected a type member annotation");
+      this.expectTypeMemberSeparator();
+      const member = { type: params ? "TSMethodSignature" : "TSPropertySignature", key: key.key, readonly, optional, annotation };
+      if (params) Object.assign(member, { params, typeParameters });
+      members.push(this.finish(member, memberStart));
+    }
+    this.expect("}");
+    return this.finish({ type: "TSTypeLiteral", members }, start);
+  }
+
+  parseTypeIndexSignature(start, readonly) {
+    this.expect("[");
+    const name = this.bindingIdentifierLoose();
+    const indexType = this.parseTypeAnnotation();
+    if (!indexType) this.unexpected("Expected an index signature parameter type");
+    this.expect("]");
+    const annotation = this.parseTypeAnnotation();
+    if (!annotation) this.unexpected("Expected an index signature value type");
+    this.expectTypeMemberSeparator();
+    return this.finish({ type: "TSIndexSignature", readonly, name, indexType, annotation }, start);
+  }
+
+  expectTypeMemberSeparator() {
+    if (!this.eat(";") && !this.eat(",") && !this.is("}") && !this.token.newlineBefore) {
+      this.unexpected("Expected a type member separator");
+    }
+  }
+
+  parseTypeAnnotation() {
+    if (!this.is(":")) return null;
+    const start = this.token.start;
+    this.advance();
+    const typeAnnotation = this.parseType();
+    return this.finish({ type: "TSTypeAnnotation", typeAnnotation }, start);
+  }
+
+  parseTypeAlias() {
+    const start = this.token.start;
+    this.expect("type");
+    const id = this.bindingIdentifierLoose();
+    const typeParameters = this.parseTypeParameters();
+    this.expect("=");
+    const typeAnnotation = this.parseType();
+    this.semicolon();
+    return this.finish({ type: "TSTypeAliasDeclaration", id, typeParameters, typeAnnotation }, start);
+  }
+
+  parseInterface() {
+    const start = this.token.start;
+    this.expect("interface");
+    const id = this.bindingIdentifierLoose();
+    const typeParameters = this.parseTypeParameters();
+    const heritage = [];
+    if (this.eat("extends")) {
+      do {
+        const start = this.token.start;
+        const expression = this.parseTypeName();
+        const typeArguments = this.is("<") ? this.parseTypeArguments() : null;
+        heritage.push(this.finish({ type: "TSInterfaceHeritage", expression, typeArguments }, start));
+      } while (this.eat(","));
+    }
+    const body = this.parseTypeBody();
+    return this.finish({ type: "TSInterfaceDeclaration", id, typeParameters, heritage, body }, start);
+  }
+};

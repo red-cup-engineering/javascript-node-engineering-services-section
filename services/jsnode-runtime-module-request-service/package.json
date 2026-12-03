@@ -1,0 +1,30 @@
+{
+  "name": "@red-cup-engineering/jsnode-runtime-module-request-service",
+  "version": "0.1.0-dev.0",
+  "type": "module",
+  "description": "Reads static and computed Node.js runtime module requests and their lexical CommonJS try/catch boundaries.",
+  "exports": {
+    ".": "./src/runtime-module-requests.mjs",
+    "./source-program": "./src/source-program.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "test/*.test.mjs"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "dependencies": {
+    "@red-cup-engineering/javascript-parser-service": "0.2.5-dev.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/red-cup-engineering/javascript-node-engineering-services-section.git",
+    "directory": "services/jsnode-runtime-module-request-service"
+  },
+  "license": "MIT"
+}

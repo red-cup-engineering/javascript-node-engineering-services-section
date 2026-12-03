@@ -206,16 +206,11 @@ export const withTypeScript = Base => class extends Base {
       this.expect(")");
       return this.finish({ type: "TSParenthesizedType", typeAnnotation }, start);
     }
-    if (this.is("{")) return this.parseTypeBody();
+    if (this.is("{")) return this.isMappedTypeAhead() ? this.parseMappedType() : this.parseTypeBody();
     if (this.eat("[")) {
       const elementTypes = [];
       while (!this.is("]")) {
-        const elementStart = this.token.start;
-        const rest = this.eat("...");
-        const element = this.parseType();
-        if (rest) elementTypes.push(this.finish({ type: "TSRestType", typeAnnotation: element }, elementStart));
-        else if (this.eat("?")) elementTypes.push(this.finish({ type: "TSOptionalType", typeAnnotation: element }, elementStart));
-        else elementTypes.push(element);
+        elementTypes.push(this.parseTupleElement());
         if (!this.eat(",")) break;
       }
       this.expect("]");
@@ -226,10 +221,40 @@ export const withTypeScript = Base => class extends Base {
       const literal = this.parseExpressionAtom();
       return this.finish({ type: "TSLiteralType", literal }, start);
     }
+    if (this.token.type === "template" && this.token.opening) {
+      const template = this.parseTemplate(false, true);
+      return template.type === "TemplateLiteral" ? this.finish({ type: "TSLiteralType", literal: template }, start) : template;
+    }
+    if (this.eat("infer")) {
+      const name = this.bindingIdentifierLoose();
+      const constraint = this.eat("extends") ? this.parseType(false) : null;
+      return this.finish({ type: "TSInferType", name, constraint }, start);
+    }
     if (this.token.type !== "name" || this.isTypeReservedName()) this.unexpected("Expected a type");
     const typeName = this.parseTypeName();
     const typeArguments = !this.token.newlineBefore && this.is("<") ? this.parseTypeArguments() : null;
     return this.finish({ type: "TSTypeReference", typeName, typeArguments }, start);
+  }
+
+  parseTupleElement() {
+    const start = this.token.start;
+    const rest = this.eat("...");
+    const named = this.token.type === "name" && this.probe(() => {
+      this.advance();
+      this.eat("?");
+      return this.is(":");
+    });
+    if (named) {
+      const name = this.identifierName();
+      const optional = this.eat("?");
+      this.expect(":");
+      const elementType = this.parseType();
+      return this.finish({ type: "TSNamedTupleMember", name, elementType, rest, optional }, start);
+    }
+    const typeAnnotation = this.parseType();
+    if (rest) return this.finish({ type: "TSRestType", typeAnnotation }, start);
+    if (this.eat("?")) return this.finish({ type: "TSOptionalType", typeAnnotation }, start);
+    return typeAnnotation;
   }
 
   isTypeFunctionAhead() {
@@ -267,7 +292,7 @@ export const withTypeScript = Base => class extends Base {
   }
 
   isTypeReservedName() {
-    return /^(?:break|case|catch|class|const|continue|debugger|default|delete|do|else|export|extends|finally|for|function|if|in|infer|instanceof|new|return|super|switch|throw|try|var|while|with)$/u.test(this.token.value);
+    return /^(?:break|case|catch|class|const|continue|debugger|default|delete|do|else|export|extends|finally|for|function|if|in|instanceof|new|return|super|switch|throw|try|var|while|with)$/u.test(this.token.value);
   }
 
   parseTypeName() {
@@ -294,10 +319,18 @@ export const withTypeScript = Base => class extends Base {
     const params = [];
     do {
       const start = this.token.start;
+      const modifiers = [];
+      while (this.isName("const") || this.isName("in") || this.isName("out")) {
+        const next = this.peek();
+        if (next.type !== "name") break;
+        if (next.newlineBefore || modifiers.includes(this.token.value)) this.unexpected("Invalid type parameter modifier");
+        modifiers.push(this.token.value);
+        this.advance();
+      }
       const name = this.bindingIdentifierLoose();
       const constraint = this.eat("extends") ? this.parseType(false) : null;
       const defaultType = this.eat("=") ? this.parseType() : null;
-      params.push(this.finish({ type: "TSTypeParameter", name, constraint, defaultType }, start));
+      params.push(this.finish({ type: "TSTypeParameter", name, modifiers, constraint, defaultType }, start));
     } while (this.eat(",") && !this.isTypeClose());
     this.expectTypeClose();
     return params;
@@ -307,7 +340,8 @@ export const withTypeScript = Base => class extends Base {
     const start = this.token.start;
     this.expect("import");
     this.expect("(");
-    const source = this.parseModuleSource();
+    const source = this.token.type === "template" && this.token.opening && this.token.tail
+      ? this.parseTemplate(false, true) : this.parseModuleSource();
     const options = this.eat(",") ? this.parseImportTypeOptions() : null;
     this.expect(")");
     const qualifier = this.eat(".") ? this.parseTypeName() : null;
@@ -337,6 +371,43 @@ export const withTypeScript = Base => class extends Base {
     this.eat(",");
     this.expect("}");
     return this.finish({ type: "TSImportTypeOptions", attributeClause }, start);
+  }
+
+  isMappedTypeAhead() {
+    return this.probe(() => {
+      this.expect("{");
+      if (this.is("+") || this.is("-")) this.advance();
+      this.eat("readonly");
+      if (!this.eat("[") || this.token.type !== "name") return false;
+      this.advance();
+      return this.isName("in");
+    });
+  }
+
+  parseMappedType() {
+    const start = this.token.start;
+    this.expect("{");
+    const readonly = this.parseMappedModifier("readonly");
+    this.expect("[");
+    const name = this.bindingIdentifierLoose();
+    this.expect("in");
+    const keyType = this.parseType();
+    const nameType = this.eat("as") ? this.parseType() : null;
+    this.expect("]");
+    const optional = this.parseMappedModifier("?");
+    const annotation = this.parseTypeAnnotation();
+    this.eat(";");
+    this.expect("}");
+    return this.finish({ type: "TSMappedType", readonly, name, keyType, nameType, optional, annotation }, start);
+  }
+
+  parseMappedModifier(keyword) {
+    if (this.eat(keyword)) return true;
+    if (!this.is("+") && !this.is("-")) return false;
+    const modifier = this.token.value;
+    this.advance();
+    this.expect(keyword);
+    return modifier;
   }
 
   parseTypeBody() {

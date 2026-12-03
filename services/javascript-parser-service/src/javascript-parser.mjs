@@ -1404,7 +1404,7 @@ class Parser {
     return args;
   }
 
-  parseTemplate(tagged = false) {
+  parseTemplate(tagged = false, typeMode = false) {
     const start = this.token.start;
     const quasis = [];
     const expressions = [];
@@ -1416,9 +1416,12 @@ class Parser {
       quasis.push({ type: "TemplateElement", value: { raw: token.raw, cooked: token.value }, tail: token.tail, start: elementStart, end: elementEnd });
       this.advance();
       if (token.tail) break;
-      expressions.push(this.parseExpression());
+      expressions.push(typeMode ? this.parseType() : this.parseExpression());
       if (this.token.type !== "template" || this.token.opening) this.unexpected("Expected template continuation");
       token = this.token;
+    }
+    if (typeMode && expressions.length) {
+      return this.finish({ type: "TSTemplateLiteralType", quasis, types: expressions }, start);
     }
     return this.finish({ type: "TemplateLiteral", quasis, expressions }, start);
   }

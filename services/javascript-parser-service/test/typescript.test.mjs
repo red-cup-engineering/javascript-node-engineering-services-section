@@ -108,6 +108,36 @@ test("typed JSX tags and import type attributes share the source scanner", () =>
   assert.throws(() => parseJsx(text), SyntaxError);
 });
 
+test("utility type syntax retains dependencies in substitutions, keys and tuple members", () => {
+  const text = [
+    'type Members<in out Model extends object> = {',
+    '  +readonly [Key in keyof import("keys").Table as `route-${Key}`]-?: Model[Key];',
+    '};',
+    'type Payload = [head: import("head").Type, tail?: typeof import("tail").Value, ...rest: number[]];',
+    'type Value<T> = T extends infer V extends import("constraint").Value ? V : import(`fallback`).Value;',
+    'type Label<T> = `label-${import("template").Name<T>}`;',
+    'const read = <const T,>(value: T) => <p>{value}</p>;',
+  ].join("\n");
+  const program = parseTypeScript(text, { jsx: true });
+  const [members, tuple, conditional, label, declaration] = program.body;
+  assert.deepEqual(members.typeParameters[0].modifiers, ["in", "out"]);
+  assert.equal(members.typeAnnotation.type, "TSMappedType");
+  assert.equal(members.typeAnnotation.readonly, "+");
+  assert.equal(members.typeAnnotation.optional, "-");
+  assert.equal(members.typeAnnotation.nameType.type, "TSTemplateLiteralType");
+  assert.deepEqual(tuple.typeAnnotation.elementTypes.map(({ name, optional, rest }) => [name.name, optional, rest]), [
+    ["head", false, false], ["tail", true, false], ["rest", false, true],
+  ]);
+  assert.equal(conditional.typeAnnotation.extendsType.type, "TSInferType");
+  assert.equal(label.typeAnnotation.types[0].type, "TSImportType");
+  assert.deepEqual(declaration.declarations[0].init.typeParameters[0].modifiers, ["const"]);
+  const requests = [];
+  walkJavaScript(program, node => {
+    if (node.type === "TSImportType") requests.push(text.slice(node.source.start, node.source.end));
+  });
+  assert.deepEqual(requests, ['"keys"', '"head"', '"tail"', '"constraint"', '`fallback`', '"template"']);
+});
+
 test("TypeScript refuses incomplete declarations and unsupported grammar for compatibility", () => {
   for (const source of [
     "type Broken = Box<;",
@@ -116,7 +146,11 @@ test("TypeScript refuses incomplete declarations and unsupported grammar for com
     "import Broken = require();",
     "type Missing = import().Member;",
     "enum Compatibility { Value = 1 }",
-    "type Mapped = { [K in keyof Keys]: Keys[K] };",
+    "type Mapped = { [K keyof Keys]: Keys[K] };",
+    "type Mapped = { [K in Keys]+: Keys[K] };",
+    "interface Modifier<in\nT> {}",
+    "interface Modifier<const const T> {}",
+    "interface Modifier<in out extends Constraint> {}",
     "const ambiguous = value < <Generic<Foo>> (input);",
     "const ambiguous = value < Generic < Foo > as > input;",
     'interface\nThing { field: import("schema").Value; }',

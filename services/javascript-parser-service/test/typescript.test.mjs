@@ -175,6 +175,27 @@ test("typed class members, heritage and ambient signatures retain source referen
   assert.deepEqual(sources, ["value", "output", "route", "base", "mapper", "data", "options", "render", "retry", "load", "handler"]);
 });
 
+test("enums and return predicates preserve initializer and annotation evidence", () => {
+  const source = `export const enum State { Open, Method = require("states"), }
+    declare function assert(this: import("receiver").Cell, value: unknown): asserts value is import("shape").Value;
+    declare function expect(value: unknown): asserts value;
+    type Guard = (value: unknown) => value is import("guard").Input;
+    interface StateGuard { check(this: Guard): this is import("self").State; }
+    const validate = (value: unknown): value is import("validation").State => Boolean(value);`;
+  const program = parseTypeScript(source);
+  const [enumeration, assertion, guard, alias, iface, arrow] = program.body;
+  assert.equal(enumeration.declaration.type, "TSEnumDeclaration");
+  assert.equal(enumeration.declaration.const, true);
+  assert.equal(enumeration.declaration.members[1].initializer.callee.name, "require");
+  assert.equal(assertion.params[0].name, "this");
+  assert.equal(assertion.returnType.typeAnnotation.asserts, true);
+  assert.equal(assertion.returnType.typeAnnotation.typeAnnotation.source.value, "shape");
+  assert.equal(guard.returnType.typeAnnotation.typeAnnotation, null);
+  assert.equal(alias.typeAnnotation.returnType.parameterName.name, "value");
+  assert.equal(iface.body.members[0].annotation.typeAnnotation.parameterName.name, "this");
+  assert.equal(arrow.declarations[0].init.returnType.typeAnnotation.typeAnnotation.source.value, "validation");
+});
+
 test("TypeScript refuses incomplete declarations and unsupported grammar for compatibility", () => {
   for (const source of [
     "type Broken = Box<;",
@@ -182,7 +203,12 @@ test("TypeScript refuses incomplete declarations and unsupported grammar for com
     "interface Broken { field: }",
     "import Broken = require();",
     "type Missing = import().Member;",
-    "enum Compatibility { Value = 1 }",
+    "namespace Compatibility { export const value = 1; }",
+    "enum Broken { One =, Two }",
+    "const invalid = enum();",
+    "class Broken { constructor(private this: string) {} }",
+    "function broken(x: unknown): asserts x is ;",
+    "type Broken = this<string>;",
     "type Mapped = { [K keyof Keys]: Keys[K] };",
     "type Mapped = { [K in Keys]+: Keys[K] };",
     "interface Modifier<in\nT> {}",

@@ -144,20 +144,20 @@ export const withTypeScript = Base => class extends Base {
     return decorators;
   }
 
-  parseDecoratedClass(allowAnonymous = false) {
+  parseDecoratedClass(allowAnonymous = false, isStatement = true) {
     const start = this.token.start;
     const decorators = this.parseDecorators();
-    const exported = this.isName("export");
+    const exported = isStatement && this.isName("export");
     let node;
     if (exported) {
       node = this.parseExport();
     } else {
       const abstract = this.eat("abstract");
-      node = this.parseClass(start, true, allowAnonymous);
+      node = this.parseClass(start, isStatement, allowAnonymous);
       if (abstract) node.abstract = true;
     }
     const declaration = exported ? node.declaration : node;
-    if (declaration?.type !== "ClassDeclaration") this.unexpected("Expected a class declaration after decorators");
+    if (isStatement && declaration?.type !== "ClassDeclaration") this.unexpected("Expected a class declaration after decorators");
     declaration.decorators = [...decorators, ...(declaration.decorators ?? [])];
     node.start = start;
     return node;
@@ -181,7 +181,14 @@ export const withTypeScript = Base => class extends Base {
   parseModifiedDeclaration() {
     const next = this.peek();
     const { start, value: modifier } = this.token;
-    if (next.newlineBefore || (modifier === "abstract" ? next.value !== "class" : !AMBIENT_DECLARATIONS.has(next.value))) return null;
+    if (next.newlineBefore) return null;
+    const resourceDeclaration = modifier === "declare" && ["await", "using"].includes(next.value)
+      && this.probe(() => {
+        this.advance();
+        return this.isUsingDeclarationAhead();
+      });
+    if (!resourceDeclaration
+      && (modifier === "abstract" ? next.value !== "class" : !AMBIENT_DECLARATIONS.has(next.value))) return null;
     this.advance();
     const declaration = this.isName("global") ? this.parseModuleDeclaration() : this.parseStatement();
     if (!declaration.type.endsWith("Declaration")) this.unexpected("Expected a declaration after a TypeScript modifier");
@@ -803,10 +810,25 @@ export const withTypeScript = Base => class extends Base {
   parseTypeHeritage(type) {
     const heritage = [];
     do {
+      // A brace normally starts the declaration body. An object literal
+      // operand can precede a second brace or another heritage operand.
+      if (this.is("{") && !this.probe(() => {
+        this.parseObjectLiteral();
+        return this.is("{") || this.is(",");
+      })) break;
       const start = this.token.start;
-      this.assertTypeName();
-      const expression = this.parseTypeName();
-      const typeArguments = this.is("<") ? this.parseTypeArguments() : null;
+      const qualifiedName = this.token.type === "name" && this.probe(() => {
+        this.assertTypeName();
+        this.parseTypeName();
+        if (this.is("<")) this.parseTypeArguments();
+        return this.is("{") || this.is(",");
+      });
+      let expression = qualifiedName ? this.parseTypeName() : this.parseSubscripts(this.parseExpressionAtom(), true);
+      let typeArguments = this.is("<") ? this.parseTypeArguments() : null;
+      if (expression.type === "TSInstantiationExpression" && !expression.parenthesized) {
+        typeArguments = expression.typeArguments;
+        expression = expression.expression;
+      }
       heritage.push(this.finish({ type, expression, typeArguments }, start));
     } while (this.eat(","));
     return heritage;

@@ -361,6 +361,95 @@ test("typed source reports legacy numeric and string escapes at the original tok
   }
 });
 
+test("heritage expressions preserve type arguments, reference calls and source spans", () => {
+  const source = `interface Item extends Base.Model<T>,
+    mixin<import("argument").T>(require("factory")).View<import("view").T>, {}
+    interface Value extends { field: require("object") } {}
+    class Model implements Registry[require("entry")], {}`;
+  const [item, value, model] = parseTypeScript(source).body;
+  assert.equal(item.heritage[0].expression.type, "TSQualifiedName");
+  assert.equal(item.heritage[1].expression.object.type, "CallExpression");
+  assert.equal(item.heritage[1].typeArguments[0].source.value, "view");
+  assert.equal(value.heritage[0].expression.type, "ObjectExpression");
+  assert.equal(model.implements[0].expression.type, "MemberExpression");
+  assert.deepEqual(model.body.body, []);
+  const references = [];
+  walkJavaScript(item, node => {
+    if (node.type === "Literal") references.push(source.slice(node.start, node.end));
+  });
+  assert.deepEqual(references, ['"factory"', '"argument"', '"view"']);
+});
+
+test("unterminated TypeScript literals retain precise diagnostic positions", () => {
+  for (const [source, pos, detail] of [
+    ['const text = "🛰', 16, "Unterminated string literal."],
+    ['const text = "🛰\r\n', 16, "Unterminated string literal."],
+    ['const text = "🛰\\', 17, "Unexpected end of text."],
+    ['const text = `a ${1}🛰', 22, "Unterminated template literal."],
+    ['const pattern = /🛰', 16, "Unterminated regular expression literal."],
+  ]) {
+    assert.throws(() => parseTypeScript(source), { code: "ERR_TYPED_LITERAL", pos, detail });
+  }
+});
+
+test("TypeScript number diagnostics distinguish malformed digits, separators and bigints", () => {
+  const prefix = "const number = ";
+  for (const [literal, offset, detail] of [
+    ["0b2", 2, "Binary digit expected."],
+    ["0o8", 2, "Octal digit expected."],
+    ["0xg", 2, "Hexadecimal digit expected."],
+    ["1e+", 3, "Digit expected."],
+    ["0x_1", 2, "Numeric separators are not allowed here."],
+    ["1_;", 1, "Numeric separators are not allowed here."],
+    ["1__2", 2, "Multiple consecutive numeric separators are not permitted."],
+    ["1.0n", 0, "A bigint literal must be an integer."],
+    ["1e3n", 0, "A bigint literal cannot use exponential notation."],
+    ["1.2name", 3, "An identifier or keyword cannot immediately follow a numeric literal."],
+    ["123name", 4, "An identifier or keyword cannot immediately follow a numeric literal."],
+    ["-012", 0, "Octal literals are not allowed. Use the syntax '-0o12'."],
+  ]) {
+    assert.throws(() => parseTypeScript(prefix + literal), { code: "ERR_TYPED_LITERAL", pos: prefix.length + offset, detail });
+  }
+  const valid = parseTypeScript("const numbers = [0b1_0, 0xAA_BB, 1_000.1_0, 1e1_0, 1_000n];");
+  assert.deepEqual(valid.body[0].declarations[0].init.elements.map(node => node.value), [2, 43707, 1000.1, 1e10, 1000n]);
+});
+
+test("typed strings diagnose malformed escapes and retain exact valid values", () => {
+  const prefix = 'const text = "';
+  for (const [escape, offset, detail] of [
+    [String.raw`\x0"`, 3, "Hexadecimal digit expected."],
+    [String.raw`\u12"`, 4, "Hexadecimal digit expected."],
+    [String.raw`\u{}"`, 3, "Hexadecimal digit expected."],
+    [String.raw`\u{3G}"`, 4, "Unterminated Unicode escape sequence."],
+    [String.raw`\u{10`, 5, "Unexpected end of text."],
+    [String.raw`\u{110000}"`, 3, "An extended Unicode escape value must be between 0x0 and 0x10FFFF inclusive."],
+  ]) {
+    assert.throws(() => parseTypeScript(prefix + escape), { code: "ERR_TYPED_LITERAL", pos: prefix.length + offset, detail });
+  }
+  const source = String.raw`const text = "\x41\u0042\u{1F6F0}";`;
+  assert.equal(parseTypeScript(source).body[0].declarations[0].init.value, "AB🛰");
+  const comment = "const text = /* 🛰\r\n";
+  assert.throws(() => parseTypeScript(comment), { code: "ERR_TYPED_COMMENT", pos: comment.length, line: 2, column: 1, detail: "'*/' expected." });
+});
+
+test("class expressions and ambient resources expose their decorators, initializers and types", () => {
+  const source = `const Service = @register(require("decorator")) abstract class {
+    declare name: import("field").T;
+  };
+  declare using resource: import("type").Resource;
+  declare await using other = require("initializer");`;
+  const [service, resource, other] = parseTypeScript(source).body;
+  const cls = service.declarations[0].init;
+  assert.equal(cls.type, "ClassExpression");
+  assert.equal(cls.abstract, true);
+  assert.match(source.slice(cls.start, cls.end), /^@register/u);
+  assert.equal(cls.decorators[0].expression.arguments[0].arguments[0].value, "decorator");
+  assert.equal(resource.declare, true);
+  assert.equal(resource.kind, "using");
+  assert.equal(other.declare, true);
+  assert.equal(other.kind, "await using");
+});
+
 test("TypeScript refuses incomplete declarations and unsupported grammar for compatibility", () => {
   for (const source of [
     "type Broken = Box<;",

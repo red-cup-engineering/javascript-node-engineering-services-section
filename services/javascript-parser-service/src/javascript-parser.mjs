@@ -6,12 +6,14 @@
  * modules and scripts, classes with private members and static blocks,
  * async functions and generators, destructuring, spread, optional chaining,
  * template literals, regular expressions, BigInt, numeric separators, import
- * attributes, `import.meta` and dynamic `import()`. JSX and TypeScript are not
- * JavaScript and are refused as syntax errors.
+ * attributes, `import.meta` and dynamic `import()`. An explicit option adds JSX
+ * expression grammar. TypeScript syntax is outside this parser.
  *
  * A syntax error throws a `SyntaxError` whose `pos`, `line` and `column` name
  * where parsing stopped.
  */
+
+import { readJsxTree } from "./jsx.mjs";
 
 const KEYWORDS = new Set([
   "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
@@ -394,6 +396,7 @@ class Parser {
   constructor(text, options) {
     this.text = text;
     this.sourceType = options.sourceType ?? "module";
+    this.jsx = options.jsx === true;
     this.scanner = new Scanner(text);
     this.tokens = [];
     this.inFunction = false;
@@ -1104,6 +1107,10 @@ class Parser {
       if (next.type === "punct" && next.value === "/" && (previous === null || this.regexAllowedAfter(previous))) {
         next = this.scanner.readRegExp(next.start, next.newlineBefore);
       }
+      if (this.jsx && next.value === "<" && (previous === null ||
+        this.regexAllowedAfter(previous) && previous.value !== "++" && previous.value !== "--")) {
+        next = this.skipJsxLookahead(next);
+      }
       if (next.type === "punct") {
         if (next.value === "(" || next.value === "[" || next.value === "{") depth += 1;
         else if (next.value === ")" || next.value === "]" || next.value === "}") {
@@ -1210,13 +1217,19 @@ class Parser {
       const argument = this.parseUnary();
       return this.finish({ type: "AwaitExpression", argument }, start);
     }
-    const expression = this.parseSubscripts(this.parseExpressionAtom(), true);
+    const primary = this.parseExpressionAtom();
+    if (this.isBareJsx(primary)) return primary;
+    const expression = this.parseSubscripts(primary, true);
     if (this.token.type === "punct" && (this.token.value === "++" || this.token.value === "--") && !this.token.newlineBefore) {
       const operator = this.token.value;
       this.advance();
       return this.finish({ type: "UpdateExpression", operator, prefix: false, argument: expression }, start);
     }
     return expression;
+  }
+
+  isBareJsx(node) {
+    return !node.parenthesized && (node.type === "JSXElement" || node.type === "JSXFragment");
   }
 
   parseSubscripts(base, allowCalls) {
@@ -1305,6 +1318,61 @@ class Parser {
     return this.finish({ type: "TemplateLiteral", quasis, expressions }, start);
   }
 
+  readJsx(token) {
+    const node = readJsxTree(this.text, token.start, {
+      record: value => {
+        const previous = this.tokens[this.tokens.length - 1];
+        value.newlineBefore = previous ? LINE_TERMINATOR.test(this.text.slice(previous.end, value.start)) : token.newlineBefore;
+        this.tokens.push(value);
+      },
+      fail: (offset, message) => fail(this.text, offset, message),
+      skipSpace: offset => {
+        this.scanner.pos = offset;
+        this.scanner.skipSpace();
+        return this.scanner.pos;
+      },
+      readExpression: (offset, mode) => this.readJsxExpression(offset, mode),
+    });
+    this.lastEnd = node.end;
+    this.scanner.pos = node.end;
+    return node;
+  }
+
+  readJsxExpression(start, mode) {
+    this.scanner.pos = start;
+    this.token = this.scanner.next();
+    this.expect("{");
+    const spread = this.eat("...");
+    if (mode === "spread" && !spread || mode === "attribute" && spread) this.unexpected("Unexpected JSX spread");
+    const empty = this.is("}");
+    if (empty && (mode === "spread" || spread)) this.unexpected("Expected a JSX expression");
+    const expression = empty
+      ? { type: "JSXEmptyExpression", start: start + 1, end: this.token.start }
+      : this.parseExpression();
+    if (!this.is("}")) this.unexpected("Expected a closing JSX brace");
+    this.tokens.push(this.token);
+    const end = this.token.end;
+    this.lastEnd = end;
+    if (mode === "spread") return { type: "JSXSpreadAttribute", start, end, argument: expression };
+    return { type: spread ? "JSXSpreadChild" : "JSXExpressionContainer", start, end, expression };
+  }
+
+  skipJsxLookahead(token) {
+    const originalToken = this.token;
+    const originalEnd = this.lastEnd;
+    const originalTokenCount = this.tokens.length;
+    const originalContext = [this.inFunction, this.inAsync, this.inGenerator, this.inClassField];
+    try {
+      const node = this.readJsx(token);
+      return { type: "jsx", value: "", start: token.start, end: node.end };
+    } finally {
+      this.token = originalToken;
+      this.lastEnd = originalEnd;
+      this.tokens.length = originalTokenCount;
+      [this.inFunction, this.inAsync, this.inGenerator, this.inClassField] = originalContext;
+    }
+  }
+
   parseExpressionAtom() {
     let token = this.token;
     const start = token.start;
@@ -1360,10 +1428,16 @@ class Parser {
         return this.identifierName();
       }
       case "punct":
+        if (this.jsx && token.value === "<") {
+          const element = this.readJsx(token);
+          this.token = this.scanner.next();
+          return element;
+        }
         if (token.value === "(") {
           this.advance();
           const expression = this.parseExpression();
           this.expect(")");
+          if (this.jsx) expression.parenthesized = true;
           return expression;
         }
         if (token.value === "[") return this.parseArrayLiteral();
@@ -1499,13 +1573,21 @@ export function parseJavaScript(text, { sourceType = "module" } = {}) {
   return new Parser(text, { sourceType }).parseProgram();
 }
 
+/** Parse JSX and JavaScript together. JSX text and attribute string values
+ * preserve their source spelling. Grouped expressions carry `parenthesized: true`.
+ */
+export function parseJsx(text, { sourceType = "module" } = {}) {
+  if (typeof text !== "string") throw new TypeError("JSX source must be a string");
+  return new Parser(text, { sourceType, jsx: true }).parseProgram();
+}
+
 const NON_CHILD_KEYS = new Set(["type", "start", "end", "comments", "tokens", "regex", "value", "raw", "bigint"]);
 
 /** Visit every node depth-first; `visit(node, parent)` returning `false` skips that node's children. */
 export function walkJavaScript(node, visit, parent = null) {
   if (visit(node, parent) === false) return;
   for (const key of Object.keys(node)) {
-    if (NON_CHILD_KEYS.has(key) && !(key === "value" && node.type === "Property") && !(key === "value" && (node.type === "MethodDefinition" || node.type === "PropertyDefinition" || node.type === "ImportAttribute"))) continue;
+    if (NON_CHILD_KEYS.has(key) && !(key === "value" && node.type === "Property") && !(key === "value" && (node.type === "MethodDefinition" || node.type === "PropertyDefinition" || node.type === "ImportAttribute" || node.type === "JSXAttribute"))) continue;
     const child = node[key];
     if (Array.isArray(child)) {
       for (const item of child) if (item && typeof item.type === "string") walkJavaScript(item, visit, node);

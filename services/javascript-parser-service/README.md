@@ -15,6 +15,14 @@ Read JavaScript source as a module syntax tree with exact spans without executin
 
 Run `npm ci`, then `npm test` and `npm run test:consumer`.
 
+## JSX
+
+`parseJsx(text, options)` accepts JSX elements and fragments together with
+JavaScript and returns a syntax tree with exact source offsets. JavaScript
+expressions inside JSX participate in `walkJavaScript`. JSX text and quoted
+attributes preserve their source spelling. TypeScript syntax has a separate
+grammar.
+
 ## Module-reference sites
 
 `./module-reference-sites` exports `readJavaScriptModuleRequestSites(program)`

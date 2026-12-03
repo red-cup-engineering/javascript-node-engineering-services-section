@@ -40,13 +40,13 @@ construct signatures with declarations of destructured parameters.
 Mapped types, named tuple members, inferred type parameters, template literal
 types, and return predicates preserve dependency-bearing type nodes. Enum
 initializers participate in the same tree walk as other value expressions.
-Namespace bodies, ambient module augmentations, internal import assignments,
-and export assignments remain traversable. Syntax outside this profile, such
-as decorators, can be handled by a
-compatibility parser when this entrypoint raises `SyntaxError`. This parser
-does not perform type checking. Use the TypeScript syntax tree for source
-reading and extraction. The JavaScript lexical binding and module evidence APIs
-keep their original JavaScript contracts.
+Namespace bodies, ambient module augmentations, and import and export assignments
+remain traversable. The tree includes decorators, class index signatures,
+resource declarations, deferred imports, and reference-bearing import attributes.
+Syntax errors include a UTF-16 offset, one-based line and column, and diagnostic
+detail. `javascriptParserFeatures.typedReferenceReading` identifies this
+capability to package-reference consumers. The JavaScript lexical binding and
+module evidence APIs keep their original JavaScript contracts.
 
 ## Module-reference sites
 

@@ -53,3 +53,18 @@ test("JSX reports malformed tags, text and expression containers at source offse
       error instanceof SyntaxError && pattern.test(error.message) && error.pos >= 0 && error.line === 1);
   }
 });
+
+test("ordinary JavaScript can distinguish grouping; its default tree remains unchanged", () => {
+  const source = 'import "@red-cup-engineering/static"; require(("@red-cup-engineering/grouped"));';
+  const read = options => parseJavaScript(source, options).body[1].expression.arguments[0];
+  assert.equal(read().parenthesized, undefined);
+  assert.equal(read({ markParenthesized: true }).parenthesized, true);
+});
+
+test("JavaScript lexical adornments retain validity and compatibility evidence", () => {
+  for (const source of ["const n = 1__0;", "const n = 0b_1;", "const n = 1e_2;", 'const t = "\\u{0Q}";']) {
+    assert.throws(() => parseJavaScript(source), SyntaxError);
+  }
+  assert.equal(parseJavaScript("const n = 0x1_f;").body[0].declarations[0].init.value, 31);
+  assert.equal(parseJavaScript('const n = 0123; const s = "\\000";').tokens.filter(token => token.legacy).length, 2);
+});

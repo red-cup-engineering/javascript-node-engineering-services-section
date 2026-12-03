@@ -6,7 +6,7 @@
  * modules and scripts, classes with private members and static blocks,
  * async functions and generators, destructuring, spread, optional chaining,
  * template literals, regular expressions, BigInt, numeric separators, import
- * attributes, `import.meta` and dynamic `import()`. An explicit option adds JSX
+ * attributes, `import.meta` and dynamic `import()`. An explicit entrypoint adds JSX
  * expression grammar. TypeScript syntax is outside this parser.
  *
  * A syntax error throws a `SyntaxError` whose `pos`, `line` and `column` name
@@ -186,6 +186,7 @@ class Scanner {
         if (text[this.pos + 1] !== "u") fail(text, this.pos, "Invalid escape in identifier");
         this.pos += 2;
         const decoded = this.readUnicodeEscapeBody();
+        if (!(first ? isIdStart(decoded) : isIdContinue(decoded))) fail(text, this.pos, "Invalid escape in identifier");
         word += decoded;
       } else if (first ? isIdStart(ch) : isIdContinue(ch)) {
         word += ch;
@@ -203,7 +204,8 @@ class Scanner {
     if (text[this.pos] === "{") {
       const close = text.indexOf("}", this.pos);
       if (close < 0) fail(text, this.pos, "Invalid Unicode escape");
-      const point = Number.parseInt(text.slice(this.pos + 1, close), 16);
+      const digits = text.slice(this.pos + 1, close);
+      const point = /^[0-9a-fA-F]+$/u.test(digits) ? Number.parseInt(digits, 16) : NaN;
       if (!Number.isFinite(point) || point > 0x10ffff) fail(text, this.pos, "Invalid Unicode escape");
       this.pos = close + 1;
       return String.fromCodePoint(point);
@@ -218,31 +220,37 @@ class Scanner {
     const text = this.text;
     let pos = start;
     let bigint = false;
-    const radixDigits = (pattern) => {
+    const numericDigits = (pattern, required = true) => {
       const begin = pos;
-      while (pos < text.length && (pattern.test(text[pos]) || text[pos] === "_")) pos += 1;
-      if (pos === begin) fail(text, pos, "Expected number digits");
+      while (pos < text.length) {
+        if (text[pos] === "_") {
+          if (pos === begin || !pattern.test(text[pos + 1] ?? "")) fail(text, pos, "Invalid numeric separator");
+        } else if (!pattern.test(text[pos])) {
+          break;
+        }
+        pos += 1;
+      }
+      if (required && pos === begin) fail(text, pos, "Expected number digits");
     };
     if (text[pos] === "0" && /[xXoObB]/u.test(text[pos + 1] ?? "")) {
       const kind = text[pos + 1].toLowerCase();
       pos += 2;
-      radixDigits(kind === "x" ? /[0-9a-fA-F]/u : kind === "o" ? /[0-7]/u : /[01]/u);
+      numericDigits(kind === "x" ? /[0-9a-fA-F]/u : kind === "o" ? /[0-7]/u : /[01]/u);
       if (text[pos] === "n") { bigint = true; pos += 1; }
     } else {
-      while (pos < text.length && (isDigit(text.charCodeAt(pos)) || text[pos] === "_")) pos += 1;
+      if (text[start] === "0" && text[start + 1] === "_") fail(text, start + 1, "Invalid numeric separator");
+      numericDigits(/[0-9]/u, false);
       let decimal = false;
       if (text[pos] === ".") {
         decimal = true;
         pos += 1;
-        while (pos < text.length && (isDigit(text.charCodeAt(pos)) || text[pos] === "_")) pos += 1;
+        numericDigits(/[0-9]/u, false);
       }
       if (text[pos] === "e" || text[pos] === "E") {
         decimal = true;
         pos += 1;
         if (text[pos] === "+" || text[pos] === "-") pos += 1;
-        const begin = pos;
-        while (pos < text.length && (isDigit(text.charCodeAt(pos)) || text[pos] === "_")) pos += 1;
-        if (pos === begin) fail(text, pos, "Invalid exponent");
+        numericDigits(/[0-9]/u);
       }
       if (!decimal && text[pos] === "n") { bigint = true; pos += 1; }
     }
@@ -254,7 +262,9 @@ class Scanner {
     if (bigint) value = BigInt(clean.slice(0, -1));
     else if (/^0[0-7]+$/u.test(clean)) value = Number.parseInt(clean, 8);
     else value = Number(clean);
-    return { type: "num", value, raw, bigint: bigint ? clean.slice(0, -1) : undefined, start, end: pos, newlineBefore };
+    const legacy = /^0[0-9]/u.test(clean);
+    return { type: "num", value, raw, bigint: bigint ? clean.slice(0, -1) : undefined, start, end: pos, newlineBefore,
+      ...(legacy && { legacy: true }) };
   }
 
   readEscape(inTemplate) {
@@ -315,16 +325,24 @@ class Scanner {
     const text = this.text;
     this.pos = start + 1;
     let value = "";
+    let legacy = false;
     for (;;) {
       if (this.pos >= text.length) fail(text, start, "Unterminated string");
       const ch = text[this.pos];
       if (ch === quote) { this.pos += 1; break; }
-      if (ch === "\\") { this.pos += 1; value += this.readEscape(false); continue; }
+      if (ch === "\\") {
+        this.pos += 1;
+        const escape = text[this.pos];
+        legacy ||= /^[1-9]$/u.test(escape ?? "") || escape === "0" && isDigit(text.charCodeAt(this.pos + 1));
+        value += this.readEscape(false);
+        continue;
+      }
       if (ch === "\n" || ch === "\r") fail(text, this.pos, "Unterminated string");
       value += ch;
       this.pos += 1;
     }
-    return { type: "string", value, raw: text.slice(start, this.pos), start, end: this.pos, newlineBefore };
+    return { type: "string", value, raw: text.slice(start, this.pos), start, end: this.pos, newlineBefore,
+      ...(legacy && { legacy: true }) };
   }
 
   readTemplate(start, newlineBefore, opening) {
@@ -397,6 +415,7 @@ class Parser {
     this.text = text;
     this.sourceType = options.sourceType ?? "module";
     this.jsx = options.jsx === true;
+    this.markParenthesized = options.markParenthesized === true;
     this.scanner = new Scanner(text);
     this.tokens = [];
     this.inFunction = false;
@@ -1263,7 +1282,7 @@ class Parser {
         expression = this.finish({ type: "CallExpression", callee: expression, arguments: args, optional: false }, start);
       } else if (this.token.type === "template" && this.token.opening) {
         if (chained) this.unexpected("Tagged template in optional chain");
-        const quasi = this.parseTemplate();
+        const quasi = this.parseTemplate(true);
         expression = this.finish({ type: "TaggedTemplateExpression", tag: expression, quasi }, start);
       } else {
         break;
@@ -1300,12 +1319,13 @@ class Parser {
     return args;
   }
 
-  parseTemplate() {
+  parseTemplate(tagged = false) {
     const start = this.token.start;
     const quasis = [];
     const expressions = [];
     let token = this.token;
     for (;;) {
+      if (!tagged && token.value === null) this.unexpected("Invalid escape in untagged template");
       const elementStart = token.start + 1;
       const elementEnd = token.tail ? token.end - 1 : token.end - 2;
       quasis.push({ type: "TemplateElement", value: { raw: token.raw, cooked: token.value }, tail: token.tail, start: elementStart, end: elementEnd });
@@ -1437,7 +1457,7 @@ class Parser {
           this.advance();
           const expression = this.parseExpression();
           this.expect(")");
-          if (this.jsx) expression.parenthesized = true;
+          if (this.markParenthesized) expression.parenthesized = true;
           return expression;
         }
         if (token.value === "[") return this.parseArrayLiteral();
@@ -1567,18 +1587,22 @@ class Parser {
 /**
  * Parse JavaScript source into an ESTree `Program` with `comments` and
  * `tokens`. `sourceType` is `"module"` (default) or `"script"`.
+ * Set `markParenthesized` to distinguish an explicitly grouped expression
+ * without replacing its existing syntax node or changing its source range.
  */
-export function parseJavaScript(text, { sourceType = "module" } = {}) {
+export function parseJavaScript(text, { sourceType = "module", markParenthesized = false } = {}) {
   if (typeof text !== "string") throw new TypeError("JavaScript source must be a string");
-  return new Parser(text, { sourceType }).parseProgram();
+  return new Parser(text, { sourceType, markParenthesized }).parseProgram();
 }
+
+export const javascriptParserFeatures = Object.freeze({ markParenthesized: true });
 
 /** Parse JSX and JavaScript together. JSX text and attribute string values
  * preserve their source spelling. Grouped expressions carry `parenthesized: true`.
  */
 export function parseJsx(text, { sourceType = "module" } = {}) {
   if (typeof text !== "string") throw new TypeError("JSX source must be a string");
-  return new Parser(text, { sourceType, jsx: true }).parseProgram();
+  return new Parser(text, { sourceType, jsx: true, markParenthesized: true }).parseProgram();
 }
 
 const NON_CHILD_KEYS = new Set(["type", "start", "end", "comments", "tokens", "regex", "value", "raw", "bigint"]);
